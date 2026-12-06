@@ -136,6 +136,8 @@ class AuthRepository {
   Future<void> ensureUserProfile(User user, {bool hasPassword = false}) {
     return _firestore.collection('users').doc(user.uid).set({
       'displayName': user.displayName ?? 'Story keeper',
+      // For admins in the Firebase console; rules hide it from other users.
+      'email': ?user.email,
       'preferredLanguage': 'en',
       'timeZone': DateTime.now().timeZoneName,
       'updatedAt': FieldValue.serverTimestamp(),

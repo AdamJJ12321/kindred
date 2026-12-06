@@ -68,7 +68,34 @@ service cloud.firestore {
     }
 
     match /users/{userId} {
-      allow read, write: if signedIn() && request.auth.uid == userId;
+      function emailIsOwn() {
+        return !request.resource.data.keys().hasAny(['email'])
+          || request.resource.data.email == request.auth.token.get('email', null);
+      }
+      function emailUnchanged() {
+        return request.resource.data.get('email', null) == resource.data.get('email', null);
+      }
+      function claimsUsername() {
+        return getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.username)).data.uid == userId;
+      }
+      // Profiles hold the email, so only their owner (and console admins) read them.
+      allow read: if signedIn() && request.auth.uid == userId;
+      allow create: if signedIn() && request.auth.uid == userId && emailIsOwn()
+        && (!request.resource.data.keys().hasAny(['username']) || claimsUsername());
+      allow update: if signedIn() && request.auth.uid == userId
+        && (emailUnchanged() || emailIsOwn())
+        && (request.resource.data.get('username', null) == resource.data.get('username', null)
+          || (!resource.data.keys().hasAny(['username']) && claimsUsername()));
+    }
+
+    // One document per username, so two users can never hold the same one.
+    match /usernames/{username} {
+      allow get: if true; // Checked while creating an account, before sign-in.
+      allow create: if signedIn()
+        && username.matches('^[a-z0-9_]{3,20}$')
+        && request.resource.data.keys().hasOnly(['uid'])
+        && request.resource.data.uid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.username == username;
     }
 
     match /families/{familyId} {

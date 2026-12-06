@@ -1,6 +1,6 @@
 # Kindred Beta C
 
-Kindred is a Flutter app for preserving and exploring oral, family, cultural, local, and personal histories. This repository is the Flutter app root and uses Firebase Auth, Firestore, and Firebase Storage for Slice 1 photo/document evidence. Audio/video uploads remain deferred. Evidence metadata lives under `stories/{storyId}/evidence/{evidenceId}`.
+Kindred is a Flutter app for preserving and exploring oral, family, cultural, local, and personal histories. This repository is the Flutter app root and uses Firebase Auth and Firestore. Audio/video uploads remain deferred. Photos (shrunk to under 900 KB) and small documents are stored with their metadata under `stories/{storyId}/evidence/{evidenceId}`; the Firebase project has no Storage bucket. Usernames are reserved in `usernames/{username}`.
 
 ## Local development
 

@@ -13,6 +13,7 @@ import 'package:http/http.dart' as http;
 import 'package:usa_zipcode_address_lookup/usa_zipcode_address_lookup.dart';
 
 import 'data/auth_repository.dart';
+import 'data/evidence_file.dart';
 import 'data/story_repository.dart';
 import 'data/family_repository.dart';
 import 'data/question_repository.dart';
@@ -195,6 +196,24 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   int _selected = 0;
+  StreamSubscription<User?>? _authChanges;
+
+  @override
+  void initState() {
+    super.initState();
+    if (Firebase.apps.isEmpty) return;
+    // Saves the email of people who were already signed in before it was stored.
+    _authChanges = AuthRepository().watchAuthState().listen((user) {
+      if (user != null) AuthRepository().ensureUserProfile(user).ignore();
+    });
+  }
+
+  @override
+  void dispose() {
+    _authChanges?.cancel();
+    super.dispose();
+  }
+
   void _openStory(Story story) {
     Navigator.of(context)
         .push(MaterialPageRoute(builder: (_) => StoryDetail(story: story)));
@@ -1283,7 +1302,8 @@ class EvidenceLive extends StatelessWidget {
             data['caption'],
             data['sourceNote'],
           ].whereType<String>().where((value) => value.isNotEmpty).join(' · ');
-          return ListTile(
+          final bytes = data['bytes'];
+          final tile = ListTile(
             leading: Icon(
               data['kind'] == 'photograph'
                   ? Icons.photo_outlined
@@ -1322,6 +1342,20 @@ class EvidenceLive extends StatelessWidget {
                 PopupMenuItem(value: 'delete', child: Text('Delete evidence')),
               ],
             ),
+          );
+          if (bytes is! Blob || data['kind'] != 'photograph') return tile;
+          return Column(
+            children: [
+              Image.memory(
+                bytes.bytes,
+                width: double.infinity,
+                height: 220,
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+                errorBuilder: (_, _, _) => const SizedBox.shrink(),
+              ),
+              tile,
+            ],
           );
         }).toList();
         return Card(
@@ -1477,14 +1511,18 @@ class StoryForm extends StatefulWidget {
 class _StoryFormState extends State<StoryForm> {
   final _title = TextEditingController();
   final _description = TextEditingController();
-  final _evidenceFile = TextEditingController();
   final _evidenceCaption = TextEditingController();
   final _evidenceSource = TextEditingController();
   String _type = 'Family';
   String _evidence = 'Oral account';
   String _visibility = 'Public';
   String _status = 'published';
-  final List<PlatformFile> _pickedFiles = [];
+  final List<EvidenceFile> _pickedFiles = [];
+  String? _pickError;
+  String? _publishError;
+  // Set once the story itself is saved, so a retry only sends what is missing.
+  String? _savedStoryId;
+  int _savedFiles = 0;
   String _dateConfidence = 'approximate';
   String _dateShape = 'single';
   final _dateStart = TextEditingController();
@@ -1505,7 +1543,6 @@ class _StoryFormState extends State<StoryForm> {
   void dispose() {
     _title.dispose();
     _description.dispose();
-    _evidenceFile.dispose();
     _evidenceCaption.dispose();
     _evidenceSource.dispose();
     _dateStart.dispose();
@@ -1516,6 +1553,184 @@ class _StoryFormState extends State<StoryForm> {
     _citySearch.dispose();
     _stateSearch.dispose();
     super.dispose();
+  }
+
+  Future<void> _pickFiles({required bool photos}) async {
+    _pickError = null;
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        allowMultiple: true,
+        withData: true,
+        // FileType.image opens the phone's photo library instead of its files.
+        type: photos ? FileType.image : FileType.custom,
+        allowedExtensions: photos ? null : ['pdf', 'doc', 'docx'],
+      );
+      for (final file in result?.files ?? <PlatformFile>[]) {
+        final bytes = file.bytes;
+        if (bytes == null) {
+          _pickError = '${file.name} could not be read.';
+          continue;
+        }
+        try {
+          _pickedFiles.add(
+            photos
+                ? await EvidenceFile.photo(file.name, bytes)
+                : EvidenceFile.document(file.name, bytes),
+          );
+        } on EvidenceFileException catch (error) {
+          _pickError = error.message;
+        }
+      }
+    } catch (error) {
+      _pickError = 'Could not open your files: $error';
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _save(User user) async {
+    final repository = FirestoreStoryRepository();
+    final storyId = _savedStoryId ??= (await repository.createStory(
+      creatorId: user.uid,
+      title: _title.text.trim(),
+      description: _description.text.trim().isEmpty
+          ? 'A new Kindred story.'
+          : _description.text.trim(),
+      storyType: _type.toLowerCase(),
+      evidenceType: _evidence.toLowerCase().replaceAll(' ', '_'),
+      visibility: _visibility.toLowerCase(),
+      status: _status,
+      sourceNotes: _evidenceSource.text,
+      date: _dateStart.text.trim().isEmpty
+          ? null
+          : {
+              'kind': _dateConfidence,
+              'start': _dateStart.text.trim(),
+              if (_dateShape == 'range' && _dateEnd.text.trim().isNotEmpty)
+                'end': _dateEnd.text.trim(),
+            },
+      locations: _locations,
+    )).id;
+    while (_savedFiles < _pickedFiles.length) {
+      await repository.addEvidenceFile(
+        storyId: storyId,
+        uploadedBy: user.uid,
+        file: _pickedFiles[_savedFiles],
+        caption: _evidenceCaption.text,
+        sourceNote: _evidenceSource.text,
+        order: _savedFiles,
+      );
+      _savedFiles++;
+    }
+    if (_pickedFiles.isEmpty &&
+        (_evidenceCaption.text.trim().isNotEmpty ||
+            _evidenceSource.text.trim().isNotEmpty)) {
+      await repository.addEvidence(
+        storyId: storyId,
+        uploadedBy: user.uid,
+        kind: _evidence.toLowerCase().replaceAll(' ', '_'),
+        caption: _evidenceCaption.text,
+        sourceNote: _evidenceSource.text,
+      );
+    }
+  }
+
+  void _showEvidenceSheet() {
+    var picking = false;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      // The sheet is its own route, so it needs its own setState to show picks.
+      builder: (_) => StatefulBuilder(
+        builder: (sheetContext, setSheetState) {
+          Future<void> pick({required bool photos}) async {
+            setSheetState(() => picking = true);
+            await _pickFiles(photos: photos);
+            picking = false;
+            if (sheetContext.mounted) setSheetState(() {});
+          }
+
+          return SingleChildScrollView(
+            padding: EdgeInsets.fromLTRB(
+              20,
+              20,
+              20,
+              20 + MediaQuery.viewInsetsOf(sheetContext).bottom,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Photos and documents',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  onPressed: picking ? null : () => pick(photos: true),
+                  icon: const Icon(Icons.add_photo_alternate_outlined),
+                  label: Text(picking ? 'Adding…' : 'Choose photos'),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: picking ? null : () => pick(photos: false),
+                  icon: const Icon(Icons.upload_file),
+                  label: const Text('Choose documents'),
+                ),
+                if (_pickError != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    _pickError!,
+                    style: TextStyle(
+                      color: Theme.of(sheetContext).colorScheme.error,
+                    ),
+                  ),
+                ],
+                for (final file in _pickedFiles)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: file.isImage
+                        ? Image.memory(
+                            file.bytes,
+                            width: 48,
+                            height: 48,
+                            fit: BoxFit.cover,
+                          )
+                        : const Icon(Icons.insert_drive_file_outlined),
+                    title: Text(file.name),
+                    subtitle: Text('${file.bytes.length ~/ 1024} KB'),
+                    trailing: IconButton(
+                      tooltip: 'Remove file',
+                      icon: const Icon(Icons.close),
+                      onPressed: () {
+                        setState(() => _pickedFiles.remove(file));
+                        setSheetState(() {});
+                      },
+                    ),
+                  ),
+                TextField(
+                  controller: _evidenceCaption,
+                  decoration: const InputDecoration(
+                    labelText: 'Caption (optional)',
+                  ),
+                ),
+                TextField(
+                  controller: _evidenceSource,
+                  decoration: const InputDecoration(
+                    labelText: 'Source note (optional)',
+                  ),
+                ),
+                const SizedBox(height: 16),
+                FilledButton(
+                  onPressed: picking ? null : () => Navigator.pop(sheetContext),
+                  child: const Text('Done'),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
   }
 
   void _resetLocationInputs() {
@@ -2045,141 +2260,63 @@ class _StoryFormState extends State<StoryForm> {
           ),
         ],
         const SizedBox(height: 8),
-        OutlinedButton.icon(
+        FilledButton.icon(
+          style: FilledButton.styleFrom(
+            backgroundColor: Theme.of(context).colorScheme.secondary,
+            foregroundColor: Theme.of(context).colorScheme.onSecondary,
+            minimumSize: const Size.fromHeight(72),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(18),
+            ),
+          ),
           onPressed: _lookingUpZip ? null : _addLocation,
           icon: _lookingUpZip
               ? const SizedBox(
-                  width: 16,
-                  height: 16,
+                  width: 24,
+                  height: 24,
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
-              : const Icon(Icons.add_location_alt_outlined),
-          label: Text(
-            _lookingUpZip
-                ? 'Looking up ZIP…'
-                : 'Add location (${_locations.length})',
+              : const Icon(Icons.add_location_alt, size: 28),
+          label: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                _lookingUpZip
+                    ? 'Looking up ZIP…'
+                    : 'Add location (${_locations.length})',
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const Text(
+                'Press here to add location after filling in details',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 14),
+              ),
+            ],
           ),
         ),
         const SizedBox(height: 18),
         OutlinedButton.icon(
-          onPressed: () => showModalBottomSheet<void>(
-            context: context,
-            builder: (context) => Padding(
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Text(
-                    'Evidence details (metadata only)',
-                    style: TextStyle(fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'Attach one photo or document now. Audio and video remain deferred.',
-                  ),
-                  TextField(
-                    controller: _evidenceFile,
-                    decoration: const InputDecoration(
-                      labelText: 'File name (optional)',
-                    ),
-                  ),
-                  TextField(
-                    controller: _evidenceCaption,
-                    decoration: const InputDecoration(
-                      labelText: 'Caption (optional)',
-                    ),
-                  ),
-                  TextField(
-                    controller: _evidenceSource,
-                    decoration: const InputDecoration(
-                      labelText: 'Source note (optional)',
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  FilledButton(
-                    onPressed: () => Navigator.pop(context),
-                    child: const Text('Done'),
-                  ),
-                  const SizedBox(height: 8),
-                  OutlinedButton.icon(
-                    onPressed: () async {
-                      final result = await FilePicker.platform.pickFiles(
-                        allowMultiple: true,
-                        withData: true,
-                        type: FileType.custom,
-                        allowedExtensions: [
-                          'jpg',
-                          'jpeg',
-                          'png',
-                          'pdf',
-                          'doc',
-                          'docx',
-                        ],
-                      );
-                      if (result != null && mounted) {
-                        setState(
-                          () => _pickedFiles
-                            ..clear()
-                            ..addAll(
-                              result.files.where((file) => file.bytes != null),
-                            ),
-                        );
-                      }
-                    },
-                    icon: const Icon(Icons.upload_file),
-                    label: Text(
-                      _pickedFiles.isEmpty
-                          ? 'Choose photos or documents'
-                          : '${_pickedFiles.length} file(s) selected',
-                    ),
-                  ),
-                  if (_pickedFiles.isNotEmpty) ...[
-                    const SizedBox(height: 12),
-                    const Align(
-                      alignment: Alignment.centerLeft,
-                      child: Text(
-                        'Selected files',
-                        style: TextStyle(fontWeight: FontWeight.bold),
-                      ),
-                    ),
-                    ..._pickedFiles.asMap().entries.map((entry) {
-                      final file = entry.value;
-                      final isImage =
-                          file.extension != null &&
-                          [
-                            'jpg',
-                            'jpeg',
-                            'png',
-                          ].contains(file.extension!.toLowerCase());
-                      return ListTile(
-                        leading: isImage && file.bytes != null
-                            ? Image.memory(
-                                file.bytes!,
-                                width: 48,
-                                height: 48,
-                                fit: BoxFit.cover,
-                              )
-                            : const Icon(Icons.insert_drive_file_outlined),
-                        title: Text(file.name),
-                        subtitle: Text(
-                          '${((file.size) / 1024).toStringAsFixed(0)} KB',
-                        ),
-                        trailing: IconButton(
-                          tooltip: 'Remove file',
-                          icon: const Icon(Icons.close),
-                          onPressed: () =>
-                              setState(() => _pickedFiles.removeAt(entry.key)),
-                        ),
-                      );
-                    }),
-                  ],
-                ],
-              ),
-            ),
+          onPressed: _publishing || _savedStoryId != null
+              ? null
+              : _showEvidenceSheet,
+          icon: const Icon(Icons.add_photo_alternate_outlined),
+          label: Text(
+            _pickedFiles.isEmpty
+                ? 'Add photos or documents'
+                : 'Photos and documents (${_pickedFiles.length})',
           ),
-          icon: const Icon(Icons.attach_file),
-          label: const Text('Add evidence details later'),
         ),
+        if (_publishError != null) ...[
+          const SizedBox(height: 12),
+          Text(
+            _publishError!,
+            style: TextStyle(color: Theme.of(context).colorScheme.error),
+          ),
+        ],
         const SizedBox(height: 24),
         FilledButton(
           onPressed: _publishing
@@ -2194,71 +2331,26 @@ class _StoryFormState extends State<StoryForm> {
                     );
                     return;
                   }
-                  setState(() => _publishing = true);
+                  setState(() {
+                    _publishing = true;
+                    _publishError = null;
+                  });
                   final user = Firebase.apps.isEmpty
                       ? null
                       : FirebaseAuth.instance.currentUser;
                   if (user != null) {
-                    final storyId = await FirestoreStoryRepository()
-                        .createStory(
-                          creatorId: user.uid,
-                          title: _title.text.trim(),
-                          description: _description.text.trim().isEmpty
-                              ? 'A new Kindred story.'
-                              : _description.text.trim(),
-                          storyType: _type.toLowerCase(),
-                          evidenceType: _evidence.toLowerCase().replaceAll(
-                            ' ',
-                            '_',
-                          ),
-                          visibility: _visibility.toLowerCase(),
-                          status: _status,
-                          sourceNotes: _evidenceSource.text,
-                          date: _dateStart.text.trim().isEmpty
-                              ? null
-                              : {
-                                  'kind': _dateConfidence,
-                                  'start': _dateStart.text.trim(),
-                                  if (_dateShape == 'range' &&
-                                      _dateEnd.text.trim().isNotEmpty)
-                                    'end': _dateEnd.text.trim(),
-                                },
-                          locations: _locations,
-                        );
-                    for (final pickedFile in _pickedFiles) {
-                      final extension = pickedFile.extension?.toLowerCase();
-                      final isDocument = [
-                        'pdf',
-                        'doc',
-                        'docx',
-                      ].contains(extension);
-                      await FirestoreStoryRepository().uploadEvidenceWithRetry(
-                        storyId: storyId.id,
-                        uploadedBy: user.uid,
-                        kind: isDocument ? 'document' : 'photograph',
-                        fileName: pickedFile.name,
-                        bytes: pickedFile.bytes!,
-                        mimeType: isDocument
-                            ? 'application/octet-stream'
-                            : 'image/${extension == 'jpg' ? 'jpeg' : extension}',
-                        sourceNote: _evidenceSource.text,
-                        order: _pickedFiles.indexOf(pickedFile),
-                      );
+                    try {
+                      await _save(user);
+                    } catch (_) {
+                      if (!mounted) return;
+                      setState(() {
+                        _publishing = false;
+                        _publishError = _savedStoryId == null
+                            ? 'Your story could not be saved. Check your connection and try again.'
+                            : 'Your story was saved, but a photo or document was not. Press again to retry.';
+                      });
+                      return;
                     }
-                    if (_pickedFiles.isEmpty &&
-                        (_evidenceFile.text.trim().isNotEmpty ||
-                            _evidenceCaption.text.trim().isNotEmpty ||
-                            _evidenceSource.text.trim().isNotEmpty)) {
-                      await FirestoreStoryRepository().addEvidence(
-                        storyId: storyId.id,
-                        uploadedBy: user.uid,
-                        kind: _evidence.toLowerCase().replaceAll(' ', '_'),
-                        fileName: _evidenceFile.text,
-                        caption: _evidenceCaption.text,
-                        sourceNote: _evidenceSource.text,
-                      );
-                    }
-                    // Binary media is intentionally deferred while Firestore is the only active data store.
                   }
                   widget.onCreated(
                     Story(
@@ -2438,6 +2530,7 @@ class ProfilePage extends StatelessWidget {
                 );
               }
               final data = snapshot.data?.data();
+              final username = data?['username'] as String?;
               return Card(
                 child: ListTile(
                   leading: const CircleAvatar(child: Icon(Icons.person)),
@@ -2445,8 +2538,19 @@ class ProfilePage extends StatelessWidget {
                     data?['displayName'] as String? ?? 'Story keeper',
                   ),
                   subtitle: Text(
-                    data?['preferredLanguage'] as String? ?? 'English',
+                    username != null
+                        ? '@$username'
+                        : data?['preferredLanguage'] as String? ?? 'English',
                   ),
+                  trailing: data == null || username != null
+                      ? null
+                      : TextButton(
+                          onPressed: () => showDialog<void>(
+                            context: context,
+                            builder: (_) => UsernameDialog(userId: uid),
+                          ),
+                          child: const Text('Choose username'),
+                        ),
                 ),
               );
             },
@@ -2612,6 +2716,88 @@ class _RestorePasswordDialogState extends State<RestorePasswordDialog> {
   );
 }
 
+/// Lets accounts without a username (Google or older ones) pick theirs.
+class UsernameDialog extends StatefulWidget {
+  const UsernameDialog({
+    super.key,
+    required this.userId,
+    this.initial = '',
+    this.error,
+  });
+  final String userId;
+  final String initial;
+  final String? error;
+
+  @override
+  State<UsernameDialog> createState() => _UsernameDialogState();
+}
+
+class _UsernameDialogState extends State<UsernameDialog> {
+  late final _username = TextEditingController(text: widget.initial);
+  late String? _error = widget.error;
+  bool _busy = false;
+
+  @override
+  void dispose() {
+    _username.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    final problem = usernameError(_username.text);
+    setState(() {
+      _error = problem;
+      _busy = problem == null;
+    });
+    if (problem != null) return;
+    String? error;
+    try {
+      await UserRepository().claimUsername(widget.userId, _username.text);
+    } on UsernameTakenException {
+      error = UsernameTakenException.message;
+    } catch (_) {
+      error = 'Could not save your username. Try again.';
+    }
+    if (!mounted) return;
+    if (error == null) {
+      Navigator.pop(context);
+    } else {
+      setState(() {
+        _busy = false;
+        _error = error;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Choose a username'),
+    content: TextField(
+      controller: _username,
+      autocorrect: false,
+      decoration: InputDecoration(
+        labelText: 'Username',
+        prefixText: '@',
+        helperText: 'People use this to add you. It can’t be changed later.',
+        helperMaxLines: 2,
+        errorText: _error,
+        errorMaxLines: 2,
+        border: const OutlineInputBorder(),
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: _busy ? null : () => Navigator.pop(context),
+        child: const Text('Later'),
+      ),
+      FilledButton(
+        onPressed: _busy ? null : _save,
+        child: const Text('Save'),
+      ),
+    ],
+  );
+}
+
 class AuthPage extends StatefulWidget {
   const AuthPage({super.key});
 
@@ -2621,12 +2807,44 @@ class AuthPage extends StatefulWidget {
 
 class _AuthPageState extends State<AuthPage> {
   final _email = TextEditingController();
+  final _username = TextEditingController();
   final _password = TextEditingController();
   bool _register = false;
   bool _busy = false;
   String? _error;
 
+  /// Saves the username typed at sign-up, or asks for one if there is none yet.
+  Future<void> _ensureUsername(User user, {String typed = ''}) async {
+    final users = UserRepository();
+    String? problem;
+    try {
+      if (await users.hasUsername(user.uid)) return;
+      if (typed.isNotEmpty) {
+        await users.claimUsername(user.uid, typed);
+        return;
+      }
+    } on UsernameTakenException {
+      problem = UsernameTakenException.message;
+    } catch (_) {
+      // The account already exists, so the dialog below handles the retry.
+      problem = 'Could not save your username. Try again.';
+    }
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) =>
+          UsernameDialog(userId: user.uid, initial: typed, error: problem),
+    );
+  }
+
   Future<void> _submit() async {
+    final username = _username.text;
+    final problem = _register ? usernameError(username) : null;
+    if (problem != null) {
+      setState(() => _error = problem);
+      return;
+    }
     setState(() {
       _busy = true;
       _error = null;
@@ -2634,12 +2852,20 @@ class _AuthPageState extends State<AuthPage> {
     try {
       final auth = AuthRepository();
       if (_register) {
-        await auth.register(
+        if (!await UserRepository().isUsernameAvailable(username)) {
+          throw const UsernameTakenException();
+        }
+        final result = await auth.register(
           email: _email.text.trim(),
           password: _password.text,
         );
+        await _ensureUsername(result.user!, typed: username);
       } else {
-        await auth.signIn(email: _email.text.trim(), password: _password.text);
+        final result = await auth.signIn(
+          email: _email.text.trim(),
+          password: _password.text,
+        );
+        await _ensureUsername(result.user!);
       }
       if (mounted) Navigator.pop(context);
     } on GoogleOnlyAccountException {
@@ -2650,6 +2876,10 @@ class _AuthPageState extends State<AuthPage> {
       }
     } on FirebaseAuthException catch (error) {
       if (mounted) setState(() => _error = authErrorMessage(error));
+    } on UsernameTakenException {
+      if (mounted) setState(() => _error = UsernameTakenException.message);
+    } on FirebaseException catch (error) {
+      if (mounted) setState(() => _error = error.message ?? error.code);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -2687,6 +2917,7 @@ class _AuthPageState extends State<AuthPage> {
           builder: (_) => RestorePasswordDialog(auth: auth, user: user),
         );
       }
+      await _ensureUsername(user);
       if (mounted) Navigator.pop(context);
     } on FirebaseAuthException catch (error) {
       if (mounted) setState(() => _error = error.message ?? error.code);
@@ -2709,6 +2940,21 @@ class _AuthPageState extends State<AuthPage> {
     body: ListView(
       padding: const EdgeInsets.all(20),
       children: [
+        if (_register) ...[
+          TextField(
+            controller: _username,
+            autocorrect: false,
+            decoration: const InputDecoration(
+              labelText: 'Username',
+              prefixText: '@',
+              helperText:
+                  'People use this to add you. It can’t be changed later.',
+              helperMaxLines: 2,
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 14),
+        ],
         TextField(
           controller: _email,
           keyboardType: TextInputType.emailAddress,

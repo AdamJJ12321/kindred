@@ -1,8 +1,9 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_storage/firebase_storage.dart';
+
+import 'evidence_file.dart';
 
 class FirestoreStoryRepository {
   FirestoreStoryRepository({FirebaseFirestore? firestore})
@@ -157,9 +158,14 @@ class FirestoreStoryRepository {
     String? sourceNote,
     String? storagePath,
     String? mimeType,
+    Blob? bytes,
     int order = 0,
   }) {
-    final data = <String, dynamic>{'kind': kind, 'uploadedBy': uploadedBy};
+    final data = <String, dynamic>{
+      'kind': kind,
+      'uploadedBy': uploadedBy,
+      'bytes': ?bytes,
+    };
     data['order'] = order;
     if (fileName?.trim().isNotEmpty == true) {
       data['fileName'] = fileName!.trim();
@@ -181,74 +187,26 @@ class FirestoreStoryRepository {
         .add(data);
   }
 
-  Future<DocumentReference<Map<String, dynamic>>> uploadEvidence({
+  /// Saves a photo or document inside its evidence document, so it follows the
+  /// story's privacy rules. The project has no Firebase Storage bucket.
+  Future<DocumentReference<Map<String, dynamic>>> addEvidenceFile({
     required String storyId,
     required String uploadedBy,
-    required String kind,
-    required String fileName,
-    required List<int> bytes,
-    String? mimeType,
+    required EvidenceFile file,
     String? caption,
     String? sourceNote,
     int order = 0,
-  }) async {
-    final path =
-        'stories/$storyId/evidence/${DateTime.now().microsecondsSinceEpoch}_$fileName';
-    await FirebaseStorage.instance
-        .ref(path)
-        .putData(
-          Uint8List.fromList(bytes),
-          SettableMetadata(contentType: mimeType),
-        );
-    return addEvidence(
-      storyId: storyId,
-      uploadedBy: uploadedBy,
-      kind: kind,
-      fileName: fileName,
-      caption: caption,
-      sourceNote: sourceNote,
-      storagePath: path,
-      mimeType: mimeType,
-      order: order,
-    );
-  }
-
-  Future<DocumentReference<Map<String, dynamic>>> uploadEvidenceWithRetry({
-    required String storyId,
-    required String uploadedBy,
-    required String kind,
-    required String fileName,
-    required List<int> bytes,
-    String? mimeType,
-    String? caption,
-    String? sourceNote,
-    int order = 0,
-  }) async {
-    Object? lastError;
-    for (var attempt = 0; attempt < 3; attempt++) {
-      try {
-        return await uploadEvidence(
-          storyId: storyId,
-          uploadedBy: uploadedBy,
-          kind: kind,
-          fileName: fileName,
-          bytes: bytes,
-          mimeType: mimeType,
-          caption: caption,
-          sourceNote: sourceNote,
-          order: order,
-        );
-      } catch (error) {
-        lastError = error;
-        if (attempt < 2) {
-          await Future<void>.delayed(
-            Duration(milliseconds: 250 * (attempt + 1)),
-          );
-        }
-      }
-    }
-    throw lastError ?? StateError('Evidence upload failed');
-  }
+  }) => addEvidence(
+    storyId: storyId,
+    uploadedBy: uploadedBy,
+    kind: file.isImage ? 'photograph' : 'document',
+    fileName: file.name,
+    caption: caption,
+    sourceNote: sourceNote,
+    mimeType: file.mimeType,
+    bytes: Blob(file.bytes),
+    order: order,
+  );
 
   Future<void> updateEvidence(
     String storyId,
