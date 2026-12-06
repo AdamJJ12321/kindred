@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
@@ -261,6 +262,9 @@ class Slice3Explore extends StatefulWidget {
 
 class _Slice3ExploreState extends State<Slice3Explore> {
   final _repository = const DiscoveryRepository();
+  Stream<List<Story>> _stream = const Stream.empty();
+  StreamSubscription<User?>? _authSubscription;
+  String? _uid;
   var _map = true;
   var _mode = DiscoveryMode.community;
   var _filters = const DiscoveryFilters();
@@ -268,156 +272,253 @@ class _Slice3ExploreState extends State<Slice3Explore> {
   final _search = TextEditingController();
 
   @override
+  void initState() {
+    super.initState();
+    if (Firebase.apps.isNotEmpty) {
+      _uid = FirebaseAuth.instance.currentUser?.uid;
+      _authSubscription = FirebaseAuth.instance.authStateChanges().listen((
+        user,
+      ) {
+        if (!mounted || user?.uid == _uid) return;
+        setState(() {
+          _uid = user?.uid;
+          _stream = _storyStream();
+        });
+      });
+    }
+    _stream = _storyStream();
+  }
+
+  @override
   void dispose() {
+    _authSubscription?.cancel();
     _search.dispose();
     super.dispose();
   }
 
+  Stream<List<Story>> _storyStream() {
+    if (Firebase.apps.isEmpty) return Stream.value(mockStories);
+    final uid = _uid;
+    if (_mode == DiscoveryMode.family && uid == null) {
+      return Stream.value(const []);
+    }
+    final repository = FirestoreStoryRepository();
+    final docs = _mode == DiscoveryMode.family
+        ? repository.watchFamilyStories(uid!)
+        : repository.watchPublicStories();
+    return docs.map((list) => list.map(_storyFromDocument).toList());
+  }
+
   @override
   Widget build(BuildContext context) {
-    final stories = _repository.stories(mode: _mode, filters: _filters);
-    final timeline = _repository.timeline(mode: _mode, filters: _filters);
-    final clusters = _repository.clusters(stories);
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(20, 24, 20, 20),
-      children: [
-        Text(
-          'Kindred',
-          style: Theme.of(context).textTheme.headlineMedium
-              ?.copyWith(fontWeight: FontWeight.w700),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          'Explore the stories held by a place and its people.',
-          style: Theme.of(context).textTheme.bodyLarge,
-        ),
-        const SizedBox(height: 14),
-        const Card(
-          child: ListTile(
-            leading: Icon(Icons.auto_awesome_outlined),
-            title: Text('Today’s question'),
-            subtitle: Text(
-              'What is a meal that takes you back to a particular place or person?',
-            ),
+    return StreamBuilder<List<Story>>(
+      // A new key drops the previous mode's or account's stories and errors.
+      key: ValueKey((_mode, _uid)),
+      stream: _stream,
+      builder: (context, snapshot) {
+        final source = snapshot.data ?? const <Story>[];
+        final stories = _repository.stories(
+          source: source,
+          mode: _mode,
+          filters: _filters,
+        );
+        final timeline = _repository.timeline(
+          source: source,
+          mode: _mode,
+          filters: _filters,
+        );
+        final clusters = _repository.clusters(stories);
+
+        final bodyChildren = <Widget>[
+          Text(
+            'Kindred',
+            style: Theme.of(context).textTheme.headlineMedium
+                ?.copyWith(fontWeight: FontWeight.w700),
           ),
-        ),
-        const SizedBox(height: 18),
-        SegmentedButton<DiscoveryMode>(
-          segments: const [
-            ButtonSegment(
-              value: DiscoveryMode.community,
-              label: Text('Community'),
-            ),
-            ButtonSegment(value: DiscoveryMode.family, label: Text('Family')),
-          ],
-          selected: {_mode},
-          onSelectionChanged: (v) => setState(() => _mode = v.first),
-        ),
-        const SizedBox(height: 12),
-        SearchBar(
-          controller: _search,
-          hintText: 'Search stories, places, people',
-          leading: const Icon(Icons.search),
-          onChanged: (v) =>
-              setState(() => _filters = _filters.copyWith(query: v)),
-          trailing: [
-            IconButton(
-              tooltip: 'Show filters',
-              onPressed: () => setState(() => _showFilters = !_showFilters),
-              icon: const Icon(Icons.tune),
-            ),
-          ],
-        ),
-        if (_showFilters) _filterPanel(),
-        const SizedBox(height: 16),
-        SegmentedButton<bool>(
-          segments: const [
-            ButtonSegment(
-              value: true,
-              icon: Icon(Icons.map_outlined),
-              label: Text('Map'),
-            ),
-            ButtonSegment(
-              value: false,
-              icon: Icon(Icons.timeline_outlined),
-              label: Text('Timeline'),
-            ),
-          ],
-          selected: {_map},
-          onSelectionChanged: (v) => setState(() => _map = v.first),
-        ),
-        const SizedBox(height: 12),
-        if (stories.isEmpty)
+          const SizedBox(height: 4),
+          Text(
+            'Explore the stories held by a place and its people.',
+            style: Theme.of(context).textTheme.bodyLarge,
+          ),
+          const SizedBox(height: 14),
           const Card(
             child: ListTile(
-              leading: Icon(Icons.search_off),
-              title: Text('No stories match these filters'),
-              subtitle: Text('Try widening your search or filters.'),
-            ),
-          )
-        else if (_map) ...[
-          Semantics(
-            label: 'Accessible story list',
-            header: true,
-            child: const Text(
-              'Story locations',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-          ),
-          const SizedBox(height: 8),
-          ...clusters.entries.map(
-            (entry) => Card(
-              child: ExpansionTile(
-                leading: const Icon(Icons.location_on_outlined),
-                title: Text(
-                  '${entry.key} · ${entry.value.length} ${entry.value.length == 1 ? 'story' : 'stories'}',
-                ),
-                subtitle: const Text('Grouped nearby stories'),
-                children: entry.value
-                    .map(
-                      (s) => ListTile(
-                        title: Text(s.title),
-                        subtitle: Text('${s.date} · ${s.visibility}'),
-                        onTap: () => widget.onStoryTap(s),
-                      ),
-                    )
-                    .toList(),
+              leading: Icon(Icons.auto_awesome_outlined),
+              title: Text('Today’s question'),
+              subtitle: Text(
+                'What is a meal that takes you back to a particular place or person?',
               ),
             ),
           ),
-        ] else ...[
-          Semantics(
-            label: 'Accessible timeline story list',
-            header: true,
-            child: const Text(
-              'Timeline',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
+          const SizedBox(height: 18),
+          SegmentedButton<DiscoveryMode>(
+            segments: const [
+              ButtonSegment(
+                value: DiscoveryMode.community,
+                label: Text('Community'),
+              ),
+              ButtonSegment(
+                value: DiscoveryMode.family,
+                label: Text('Family'),
+              ),
+            ],
+            selected: {_mode},
+            onSelectionChanged: (v) => setState(() {
+              _mode = v.first;
+              _stream = _storyStream();
+            }),
           ),
-          ...timeline.entries.map(
-            (entry) => Card(
-              child: ExpansionTile(
-                leading: const Icon(Icons.event_outlined),
-                title: Text(entry.key),
+          const SizedBox(height: 12),
+          SearchBar(
+            controller: _search,
+            hintText: 'Search stories, places, people',
+            leading: const Icon(Icons.search),
+            onChanged: (v) =>
+                setState(() => _filters = _filters.copyWith(query: v)),
+            trailing: [
+              IconButton(
+                tooltip: 'Show filters',
+                onPressed: () => setState(() => _showFilters = !_showFilters),
+                icon: const Icon(Icons.tune),
+              ),
+            ],
+          ),
+          if (_showFilters) _filterPanel(),
+          const SizedBox(height: 16),
+          SegmentedButton<bool>(
+            segments: const [
+              ButtonSegment(
+                value: true,
+                icon: Icon(Icons.map_outlined),
+                label: Text('Map'),
+              ),
+              ButtonSegment(
+                value: false,
+                icon: Icon(Icons.timeline_outlined),
+                label: Text('Timeline'),
+              ),
+            ],
+            selected: {_map},
+            onSelectionChanged: (v) => setState(() => _map = v.first),
+          ),
+          const SizedBox(height: 12),
+        ];
+
+        if (snapshot.hasError) {
+          bodyChildren.add(
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.cloud_off_outlined),
+                title: const Text('Could not load stories'),
+                subtitle: Text('${snapshot.error}'),
+              ),
+            ),
+          );
+        } else if (!snapshot.hasData) {
+          bodyChildren.add(
+            const Padding(
+              padding: EdgeInsets.all(24),
+              child: Center(child: CircularProgressIndicator()),
+            ),
+          );
+        } else if (_mode == DiscoveryMode.family &&
+            Firebase.apps.isNotEmpty &&
+            _uid == null) {
+          bodyChildren.add(
+            const Card(
+              child: ListTile(
+                leading: Icon(Icons.lock_outline),
+                title: Text('Sign in to see family stories'),
                 subtitle: Text(
-                  '${entry.value.length} ${entry.value.length == 1 ? 'story' : 'stories'}',
+                  'Family and private stories appear here after you sign in.',
                 ),
-                children: entry.value
-                    .map(
-                      (s) => ListTile(
-                        title: Text(s.title),
-                        subtitle: Text(
-                          '${s.type} · ${s.evidence} · ${s.visibility}',
-                        ),
-                        onTap: () => widget.onStoryTap(s),
-                      ),
-                    )
-                    .toList(),
               ),
             ),
-          ),
-        ],
-      ],
+          );
+        } else if (stories.isEmpty) {
+          bodyChildren.add(
+            const Card(
+              child: ListTile(
+                leading: Icon(Icons.search_off),
+                title: Text('No stories match these filters'),
+                subtitle: Text(
+                  'Publish a public story, or try widening your search.',
+                ),
+              ),
+            ),
+          );
+        } else if (_map) {
+          bodyChildren.addAll([
+            Semantics(
+              label: 'Accessible story list',
+              header: true,
+              child: const Text(
+                'Story locations',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+            ),
+            const SizedBox(height: 8),
+            ...clusters.entries.map(
+              (entry) => Card(
+                child: ExpansionTile(
+                  leading: const Icon(Icons.location_on_outlined),
+                  title: Text(
+                    '${entry.key} · ${entry.value.length} ${entry.value.length == 1 ? 'story' : 'stories'}',
+                  ),
+                  subtitle: const Text('Grouped nearby stories'),
+                  children: entry.value
+                      .map(
+                        (s) => ListTile(
+                          title: Text(s.title),
+                          subtitle: Text('${s.date} · ${s.visibility}'),
+                          onTap: () => widget.onStoryTap(s),
+                        ),
+                      )
+                      .toList(),
+                ),
+              ),
+            ),
+          ]);
+        } else {
+          bodyChildren.addAll([
+            Semantics(
+              label: 'Accessible timeline story list',
+              header: true,
+              child: const Text(
+                'Timeline',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+            ),
+            ...timeline.entries.map(
+              (entry) => Card(
+                child: ExpansionTile(
+                  leading: const Icon(Icons.event_outlined),
+                  title: Text(entry.key),
+                  subtitle: Text(
+                    '${entry.value.length} ${entry.value.length == 1 ? 'story' : 'stories'}',
+                  ),
+                  children: entry.value
+                      .map(
+                        (s) => ListTile(
+                          title: Text(s.title),
+                          subtitle: Text(
+                            '${s.type} · ${s.evidence} · ${s.visibility}',
+                          ),
+                          onTap: () => widget.onStoryTap(s),
+                        ),
+                      )
+                      .toList(),
+                ),
+              ),
+            ),
+          ]);
+        }
+
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(20, 24, 20, 20),
+          children: bodyChildren,
+        );
+      },
     );
   }
 
@@ -776,6 +877,11 @@ class LiveOwnStoryFeed extends StatelessWidget {
   }
 }
 
+String _displayVisibility(String? raw) {
+  if (raw == null || raw.isEmpty) return 'Private';
+  return '${raw[0].toUpperCase()}${raw.substring(1).toLowerCase()}';
+}
+
 Story _storyFromDocument(QueryDocumentSnapshot<Map<String, dynamic>> doc) {
   final data = doc.data();
   return Story(
@@ -793,7 +899,7 @@ Story _storyFromDocument(QueryDocumentSnapshot<Map<String, dynamic>> doc) {
               'Location not added'
         : 'Location not added',
     creator: data['creatorId'] as String? ?? 'Kindred storyteller',
-    visibility: data['visibility'] as String? ?? 'Private',
+    visibility: _displayVisibility(data['visibility'] as String?),
   );
 }
 
@@ -2364,10 +2470,21 @@ class ProfilePage extends StatelessWidget {
               label: const Text('Sign in or create account'),
             );
           }
-          return OutlinedButton.icon(
-            onPressed: () => AuthRepository().signOut(),
-            icon: const Icon(Icons.logout),
-            label: Text('Sign out ${user.email ?? ''}'),
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              OutlinedButton.icon(
+                onPressed: () => AuthRepository().signOut(),
+                icon: const Icon(Icons.logout),
+                label: Text('Sign out ${user.email ?? ''}'),
+              ),
+              if (!user.providerData.any((p) => p.providerId == 'google.com'))
+                TextButton.icon(
+                  onPressed: () => _connectGoogle(context),
+                  icon: const Icon(Icons.link),
+                  label: const Text('Connect Google sign-in'),
+                ),
+            ],
           );
         },
       ),
@@ -2396,6 +2513,100 @@ class ProfilePage extends StatelessWidget {
         leading: Icon(Icons.help_outline),
         title: Text('Help and feedback'),
         trailing: Icon(Icons.chevron_right),
+      ),
+    ],
+  );
+}
+
+Future<void> _connectGoogle(BuildContext context) async {
+  final messenger = ScaffoldMessenger.of(context);
+  String message;
+  try {
+    await AuthRepository().connectGoogle();
+    message = 'Google connected. You can sign in either way.';
+  } on FirebaseAuthException catch (error) {
+    message = error.message ?? error.code;
+  } catch (error) {
+    message = 'Could not connect Google: $error';
+  }
+  messenger.showSnackBar(SnackBar(content: Text(message)));
+}
+
+/// Shown after a Google sign-in that removed an unverified account's password.
+class RestorePasswordDialog extends StatefulWidget {
+  const RestorePasswordDialog({
+    super.key,
+    required this.auth,
+    required this.user,
+  });
+  final AuthRepository auth;
+  final User user;
+
+  @override
+  State<RestorePasswordDialog> createState() => _RestorePasswordDialogState();
+}
+
+class _RestorePasswordDialogState extends State<RestorePasswordDialog> {
+  final _password = TextEditingController();
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _password.dispose();
+    super.dispose();
+  }
+
+  Future<void> _run(Future<void> Function() action) async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await action();
+      if (mounted) Navigator.pop(context);
+    } on FirebaseException catch (error) {
+      if (mounted) setState(() => _error = error.message ?? error.code);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Keep your password'),
+    content: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Text(
+          'Your email was not verified yet, so signing in with Google turned off your password. Enter a password to keep using both.',
+        ),
+        const SizedBox(height: 14),
+        TextField(
+          controller: _password,
+          obscureText: true,
+          decoration: InputDecoration(
+            labelText: 'Password',
+            errorText: _error,
+            border: const OutlineInputBorder(),
+          ),
+        ),
+      ],
+    ),
+    actions: [
+      TextButton(
+        onPressed: _busy
+            ? null
+            : () => _run(() => widget.auth.forgetPassword(widget.user)),
+        child: const Text('Use Google only'),
+      ),
+      FilledButton(
+        onPressed: _busy
+            ? null
+            : () => _run(
+                () => widget.auth.restorePassword(widget.user, _password.text),
+              ),
+        child: const Text('Save password'),
       ),
     ],
   );
@@ -2434,11 +2645,11 @@ class _AuthPageState extends State<AuthPage> {
     } on GoogleOnlyAccountException {
       if (mounted) {
         setState(
-          () => _error = 'User signed up with Google. Use the “Continue with Google” option instead.',
+          () => _error = 'Sign in with Google please.',
         );
       }
     } on FirebaseAuthException catch (error) {
-      setState(() => _error = error.message ?? error.code);
+      if (mounted) setState(() => _error = authErrorMessage(error));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -2467,7 +2678,15 @@ class _AuthPageState extends State<AuthPage> {
       _error = null;
     });
     try {
-      await AuthRepository().signInWithGoogle();
+      final auth = AuthRepository();
+      final user = (await auth.signInWithGoogle()).user!;
+      if (await auth.lostPassword(user) && mounted) {
+        await showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => RestorePasswordDialog(auth: auth, user: user),
+        );
+      }
       if (mounted) Navigator.pop(context);
     } on FirebaseAuthException catch (error) {
       if (mounted) setState(() => _error = error.message ?? error.code);

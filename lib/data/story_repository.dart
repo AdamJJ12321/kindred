@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -52,6 +53,23 @@ class FirestoreStoryRepository {
           return docs;
         });
   }
+
+  /// Stories [uid] owns plus private/family stories relatives share with them.
+  Stream<List<QueryDocumentSnapshot<Map<String, dynamic>>>> watchFamilyStories(
+    String uid,
+  ) => mergeLists(
+    watchStoriesForCreator(uid),
+    // Rules only allow familyMemberIds reads for these visibilities, so a query
+    // without the visibility filter is rejected as permission-denied.
+    _firestore
+        .collection('stories')
+        .where('status', isEqualTo: 'published')
+        .where('visibility', whereIn: ['private', 'family'])
+        .where('familyMemberIds', arrayContains: uid)
+        .snapshots()
+        .map((snapshot) => snapshot.docs),
+    (doc) => doc.id,
+  );
 
   Future<DocumentReference<Map<String, dynamic>>> createStory({
     required String creatorId,
@@ -283,4 +301,40 @@ class FirestoreStoryRepository {
           .collection('evidence')
           .orderBy('order')
           .snapshots();
+}
+
+/// Emits both lists combined, without duplicate ids, once each has loaded.
+Stream<List<T>> mergeLists<T>(
+  Stream<List<T>> first,
+  Stream<List<T>> second,
+  String Function(T) idOf,
+) {
+  List<T>? a;
+  List<T>? b;
+  final subscriptions = <StreamSubscription<List<T>>>[];
+  late final StreamController<List<T>> controller;
+  void emit() {
+    if (a == null || b == null) return;
+    final ids = a!.map(idOf).toSet();
+    controller.add([...a!, ...b!.where((item) => ids.add(idOf(item)))]);
+  }
+
+  controller = StreamController<List<T>>(
+    onListen: () {
+      subscriptions.add(
+        first.listen((v) {
+          a = v;
+          emit();
+        }, onError: controller.addError),
+      );
+      subscriptions.add(
+        second.listen((v) {
+          b = v;
+          emit();
+        }, onError: controller.addError),
+      );
+    },
+    onCancel: () => Future.wait(subscriptions.map((s) => s.cancel())),
+  );
+  return controller.stream;
 }

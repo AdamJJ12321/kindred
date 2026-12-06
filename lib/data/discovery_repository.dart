@@ -29,32 +29,47 @@ class DiscoveryFilters {
 class DiscoveryRepository {
   const DiscoveryRepository();
 
+  /// Filters an already-loaded story list (typically from Firestore).
   List<Story> stories({
+    required List<Story> source,
     DiscoveryMode mode = DiscoveryMode.community,
     DiscoveryFilters filters = const DiscoveryFilters(),
   }) {
-    final source = mockStories.where(
-      (s) => mode == DiscoveryMode.family
-          ? s.visibility == 'Family' || s.type == 'Family'
-          : s.visibility != 'Private',
-    );
+    final modeFiltered = source.where((s) {
+      final visibility = s.visibility.toLowerCase();
+      if (mode == DiscoveryMode.family) {
+        return visibility == 'family' ||
+            visibility == 'private' ||
+            s.type.toLowerCase() == 'family';
+      }
+      return visibility != 'private';
+    });
     final q = filters.query.trim().toLowerCase();
-    return source.where((s) {
+    return modeFiltered.where((s) {
       final text = '${s.title} ${s.description} ${s.location} ${s.creator}'
           .toLowerCase();
-      return (filters.type == 'All' || s.type == filters.type) &&
-          (filters.evidence == 'All' || s.evidence == filters.evidence) &&
-          (filters.visibility == 'All' || s.visibility == filters.visibility) &&
+      return (filters.type == 'All' ||
+              s.type.toLowerCase() == filters.type.toLowerCase()) &&
+          (filters.evidence == 'All' ||
+              s.evidence.toLowerCase() == filters.evidence.toLowerCase()) &&
+          (filters.visibility == 'All' ||
+              s.visibility.toLowerCase() ==
+                  filters.visibility.toLowerCase()) &&
           (q.isEmpty || text.contains(q));
     }).toList();
   }
 
   Map<String, List<Story>> timeline({
+    required List<Story> source,
     DiscoveryMode mode = DiscoveryMode.community,
     DiscoveryFilters filters = const DiscoveryFilters(),
   }) {
     final groups = <String, List<Story>>{};
-    for (final story in stories(mode: mode, filters: filters)) {
+    for (final story in stories(
+      source: source,
+      mode: mode,
+      filters: filters,
+    )) {
       final key = story.date == 'Unknown' ? 'Date uncertain' : story.date;
       groups.putIfAbsent(key, () => []).add(story);
     }
