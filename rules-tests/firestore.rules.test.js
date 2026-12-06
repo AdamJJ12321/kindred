@@ -1,6 +1,6 @@
 const fs = require('fs');
 const { initializeTestEnvironment, assertSucceeds, assertFails } = require('@firebase/rules-unit-testing');
-const { doc, setDoc, getDoc, updateDoc, deleteDoc, writeBatch, collection, getDocs, Bytes } = require('firebase/firestore');
+const { doc, setDoc, getDoc, updateDoc, deleteDoc, writeBatch, collection, getDocs, Bytes, serverTimestamp } = require('firebase/firestore');
 
 let env;
 
@@ -139,4 +139,57 @@ test('photos are saved with evidence and follow the story privacy', async () => 
   await setDoc(doc(owner, 'stories/p'), { creatorId: 'owner', status: 'published', visibility: 'private', familyMemberIds: ['owner'] });
   await assertSucceeds(setDoc(doc(owner, 'stories/p/evidence/e'), { kind: 'photograph', uploadedBy: 'owner', bytes: Bytes.fromUint8Array(new Uint8Array(900 * 1024)) }));
   await assertFails(getDoc(doc(env.authenticatedContext('other').firestore(), 'stories/p/evidence/e')));
+});
+
+test('audio and video pieces follow the story privacy and size limit', async () => {
+  const owner = env.authenticatedContext('owner').firestore();
+  const other = env.authenticatedContext('other').firestore();
+  const piece = (index, size = 10) => ({ index, bytes: Bytes.fromUint8Array(new Uint8Array(size)) });
+  const path = 'stories/m/evidence/e/chunks';
+  await setDoc(doc(owner, 'stories/m'), { creatorId: 'owner', status: 'published', visibility: 'private', familyMemberIds: ['owner', 'relative'] });
+  await assertSucceeds(setDoc(doc(owner, `${path}/0`), piece(0, 900 * 1024)));
+  await assertSucceeds(setDoc(doc(owner, `${path}/0`), piece(0)));
+  await assertFails(setDoc(doc(owner, `${path}/1`), piece(1, 900 * 1024 + 1)));
+  await assertFails(setDoc(doc(owner, `${path}/1`), piece(2)));
+  await assertFails(setDoc(doc(owner, `${path}/18`), piece(18)));
+  await assertFails(setDoc(doc(other, `${path}/1`), piece(1)));
+  await assertSucceeds(getDocs(collection(owner, path)));
+  await assertSucceeds(getDocs(collection(env.authenticatedContext('relative').firestore(), path)));
+  await assertFails(getDocs(collection(other, path)));
+  await assertFails(deleteDoc(doc(other, `${path}/0`)));
+  // Deleting a full-size clip together with its history entry.
+  const batch = writeBatch(owner);
+  for (let i = 0; i < 18; i++) batch.delete(doc(owner, `${path}/${i}`));
+  batch.delete(doc(owner, 'stories/m/evidence/e'));
+  batch.update(doc(owner, 'stories/m'), { editedAt: serverTimestamp() });
+  batch.set(doc(owner, 'stories/m/history/h'), { editedBy: 'owner', editedAt: serverTimestamp(), summary: 'x', changes: [] });
+  await assertSucceeds(batch.commit());
+});
+
+test('edit history is private to the creator and permanent', async () => {
+  const owner = env.authenticatedContext('owner').firestore();
+  const other = env.authenticatedContext('other').firestore();
+  const entry = (editedBy) => ({ editedBy, editedAt: serverTimestamp(), summary: 'Edited title', changes: [] });
+  await setDoc(doc(owner, 'stories/h'), { creatorId: 'owner', status: 'published', visibility: 'public' });
+  await assertSucceeds(setDoc(doc(owner, 'stories/h/history/1'), entry('owner')));
+  await assertFails(setDoc(doc(owner, 'stories/h/history/2'), entry('other')));
+  await assertFails(setDoc(doc(owner, 'stories/h/history/2'), { ...entry('owner'), editedAt: new Date(0) }));
+  await assertFails(setDoc(doc(other, 'stories/h/history/2'), entry('other')));
+  await assertFails(updateDoc(doc(owner, 'stories/h/history/1'), { summary: 'no' }));
+  await assertFails(deleteDoc(doc(owner, 'stories/h/history/1')));
+  await assertSucceeds(getDocs(collection(owner, 'stories/h/history')));
+  await assertFails(getDocs(collection(other, 'stories/h/history')));
+  await assertFails(getDocs(collection(env.unauthenticatedContext().firestore(), 'stories/h/history')));
+});
+
+test('a story can only show its creator\'s own username', async () => {
+  const ana = env.authenticatedContext('ana').firestore();
+  await claim(ana, 'ana', 'ana_1');
+  const story = { creatorId: 'ana', status: 'published', visibility: 'public' };
+  await assertFails(setDoc(doc(ana, 'stories/u'), { ...story, creatorUsername: 'ben_1' }));
+  await assertSucceeds(setDoc(doc(ana, 'stories/u'), { ...story, creatorUsername: 'ana_1' }));
+  await assertSucceeds(updateDoc(doc(ana, 'stories/u'), { title: 'new' }));
+  await assertFails(updateDoc(doc(ana, 'stories/u'), { creatorUsername: 'ben_1' }));
+  await assertSucceeds(setDoc(doc(ana, 'stories/old'), story));
+  await assertSucceeds(updateDoc(doc(ana, 'stories/old'), { creatorUsername: 'ana_1' }));
 });

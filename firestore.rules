@@ -54,9 +54,17 @@ service cloud.firestore {
     }
 
     match /stories/{storyId} {
+      // The shown author name must be the writer's own username.
+      function creatorUsernameIsOwn() {
+        return !request.resource.data.keys().hasAny(['creatorUsername'])
+          || request.resource.data.creatorUsername == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.username;
+      }
       allow read: if canReadStory();
-      allow create: if signedIn() && request.resource.data.creatorId == request.auth.uid;
-      allow update: if ownsStory() && request.resource.data.creatorId == resource.data.creatorId;
+      allow create: if signedIn() && request.resource.data.creatorId == request.auth.uid
+        && creatorUsernameIsOwn();
+      allow update: if ownsStory() && request.resource.data.creatorId == resource.data.creatorId
+        && (request.resource.data.get('creatorUsername', null) == resource.data.get('creatorUsername', null)
+          || creatorUsernameIsOwn());
       allow delete: if ownsStory();
 
       match /evidence/{evidenceId} {
@@ -64,6 +72,29 @@ service cloud.firestore {
         allow create: if ownsParentStory(storyId) && request.resource.data.uploadedBy == request.auth.uid;
         allow update: if ownsParentStory(storyId) && request.resource.data.uploadedBy == resource.data.uploadedBy;
         allow delete: if ownsParentStory(storyId);
+
+        // Pieces of an audio or video file, at most 900 KB each.
+        match /chunks/{chunkId} {
+          allow read: if storyIsReadable(get(/databases/$(database)/documents/stories/$(storyId)));
+          allow create, update: if ownsParentStory(storyId)
+            && request.resource.data.keys().hasOnly(['index', 'bytes'])
+            && request.resource.data.index is int
+            && request.resource.data.index >= 0
+            && request.resource.data.index < 18
+            && chunkId == string(request.resource.data.index)
+            && request.resource.data.bytes is bytes
+            && request.resource.data.bytes.size() <= 921600;
+          allow delete: if ownsParentStory(storyId);
+        }
+      }
+
+      // Past versions can hold details the creator removed, so only they read
+      // them. Entries can never be changed or deleted.
+      match /history/{entryId} {
+        allow read: if ownsParentStory(storyId);
+        allow create: if ownsParentStory(storyId)
+          && request.resource.data.editedBy == request.auth.uid
+          && request.resource.data.editedAt == request.time;
       }
     }
 

@@ -46,7 +46,7 @@ class DiscoveryRepository {
     });
     final q = filters.query.trim().toLowerCase();
     return modeFiltered.where((s) {
-      final text = '${s.title} ${s.description} ${s.location} ${s.creator}'
+      final text = '${s.title} ${s.description} ${s.places.join(' ')} ${s.creator}'
           .toLowerCase();
       return (filters.type == 'All' ||
               s.type.toLowerCase() == filters.type.toLowerCase()) &&
@@ -79,7 +79,9 @@ class DiscoveryRepository {
   Map<String, List<Story>> clusters(List<Story> stories) {
     final result = <String, List<Story>>{};
     for (final story in stories) {
-      result.putIfAbsent(story.location, () => []).add(story);
+      for (final place in story.places) {
+        result.putIfAbsent(place, () => []).add(story);
+      }
     }
     return result;
   }

@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 
 import 'evidence_file.dart';
+import 'story_details.dart';
 
 class FirestoreStoryRepository {
   FirestoreStoryRepository({FirebaseFirestore? firestore})
@@ -80,6 +83,7 @@ class FirestoreStoryRepository {
     required String evidenceType,
     String visibility = 'public',
     String status = 'published',
+    String? creatorUsername,
     String sourceNotes = '',
     Map<String, dynamic>? date,
     List<Map<String, dynamic>> locations = const [],
@@ -94,6 +98,7 @@ class FirestoreStoryRepository {
     }
     return _firestore.collection('stories').add({
       'creatorId': creatorId,
+      'creatorUsername': ?creatorUsername,
       'title': title,
       'description': description,
       'storyType': storyType,
@@ -119,22 +124,75 @@ class FirestoreStoryRepository {
     });
   }
 
-  /// Stores the previous user-authored content before an edit so the original
-  /// wording remains recoverable without introducing a separate history UI.
-  Future<void> updateStoryWithHistory({
-    required String storyId,
-    required String previousTitle,
-    required String previousDescription,
-    required Map<String, dynamic> changes,
+  DocumentReference<Map<String, dynamic>> _story(String storyId) =>
+      _firestore.collection('stories').doc(storyId);
+
+  DocumentReference<Map<String, dynamic>> _evidence(
+    String storyId,
+    String evidenceId,
+  ) => _story(storyId).collection('evidence').doc(evidenceId);
+
+  Stream<DocumentSnapshot<Map<String, dynamic>>> watchStory(String storyId) =>
+      _story(storyId).snapshots();
+
+  Stream<QuerySnapshot<Map<String, dynamic>>> watchHistory(String storyId) =>
+      _story(storyId)
+          .collection('history')
+          .orderBy('editedAt', descending: true)
+          .snapshots();
+
+  /// Adds a history entry to [batch], so it is saved together with the edit.
+  void _record(
+    WriteBatch batch,
+    String storyId,
+    String editorId,
+    String summary, {
+    List<Map<String, String>> changes = const [],
+    Map<String, dynamic> storyData = const {},
   }) {
-    return _firestore.collection('stories').doc(storyId).update({
-      ...changes,
-      'originalContent': {
-        'title': previousTitle,
-        'description': previousDescription,
-      },
-      'updatedAt': FieldValue.serverTimestamp(),
+    final now = FieldValue.serverTimestamp();
+    batch.update(_story(storyId), {
+      ...storyData,
+      'updatedAt': now,
+      'editedAt': now,
     });
+    batch.set(_story(storyId).collection('history').doc(), {
+      'editedBy': editorId,
+      'editedAt': now,
+      'summary': summary,
+      'changes': [
+        for (final change in changes) {...change}..remove('key'),
+      ],
+    });
+  }
+
+  /// Saves the fields of [after] that differ from [before] with a record of
+  /// what they were. A null value removes the field.
+  Future<void> editStory({
+    required String storyId,
+    required String editorId,
+    required Map<String, dynamic> before,
+    required Map<String, dynamic> after,
+    String? creatorUsername,
+  }) async {
+    final changes = describeChanges(before, after);
+    if (changes.isEmpty) return;
+    final batch = _firestore.batch();
+    _record(
+      batch,
+      storyId,
+      editorId,
+      'Edited ${changes.map((c) => c['field']!.toLowerCase()).join(', ')}',
+      changes: changes,
+      storyData: {
+        for (final change in changes)
+          change['key']!: after[change['key']] ?? FieldValue.delete(),
+        'creatorUsername': ?creatorUsername,
+        if (after['status'] == 'published' && before['publishedAt'] == null)
+          'publishedAt': FieldValue.serverTimestamp(),
+      },
+    );
+    await batch.commit();
   }
 
   Future<void> publishStory(String storyId) => updateStory(storyId, {
@@ -149,106 +207,132 @@ class FirestoreStoryRepository {
     });
   }
 
-  Future<DocumentReference<Map<String, dynamic>>> addEvidence({
+  /// Saves a file inside Firestore, so it follows the story's privacy rules.
+  /// The project has no Firebase Storage bucket. Photos and documents fit in
+  /// the evidence document; audio and video go in its `chunks`.
+  Future<void> addEvidence({
     required String storyId,
     required String uploadedBy,
-    required String kind,
-    String? fileName,
-    String? caption,
-    String? sourceNote,
-    String? storagePath,
-    String? mimeType,
-    Blob? bytes,
+    required EvidenceDraft draft,
     int order = 0,
-  }) {
-    final data = <String, dynamic>{
-      'kind': kind,
+    bool recordHistory = false,
+    void Function(double fraction)? onProgress,
+  }) async {
+    final ref = _evidence(storyId, draft.id);
+    final file = draft.file;
+    var chunkCount = 0;
+    if (file != null && file.isMedia) {
+      chunkCount = (file.bytes.length / maxEvidenceBytes).ceil();
+      for (var i = 0; i < chunkCount; i++) {
+        onProgress?.call(i / chunkCount);
+        final start = i * maxEvidenceBytes;
+        await ref.collection('chunks').doc('$i').set({
+          'index': i,
+          'bytes': Blob(
+            file.bytes.sublist(
+              start,
+              min(start + maxEvidenceBytes, file.bytes.length),
+            ),
+          ),
+        });
+      }
+    }
+    final batch = _firestore.batch();
+    batch.set(ref, {
+      'kind': file?.kind ?? 'other',
       'uploadedBy': uploadedBy,
-      'bytes': ?bytes,
-    };
-    data['order'] = order;
-    if (fileName?.trim().isNotEmpty == true) {
-      data['fileName'] = fileName!.trim();
+      'order': order,
+      'evidenceType': draft.evidenceType,
+      if (draft.caption.trim().isNotEmpty) 'caption': draft.caption.trim(),
+      if (draft.sourceNote.trim().isNotEmpty)
+        'sourceNote': draft.sourceNote.trim(),
+      if (file != null) ...{
+        'fileName': file.name,
+        'mimeType': file.mimeType,
+        if (file.isMedia) ...{
+          'chunkCount': chunkCount,
+          'sizeBytes': file.bytes.length,
+        } else
+          'bytes': Blob(file.bytes),
+      },
+    });
+    if (recordHistory) {
+      _record(batch, storyId, uploadedBy, 'Added evidence: ${draft.name}');
     }
-    if (caption?.trim().isNotEmpty == true) data['caption'] = caption!.trim();
-    if (sourceNote?.trim().isNotEmpty == true) {
-      data['sourceNote'] = sourceNote!.trim();
-    }
-    if (storagePath?.trim().isNotEmpty == true) {
-      data['storagePath'] = storagePath!.trim();
-    }
-    if (mimeType?.trim().isNotEmpty == true) {
-      data['mimeType'] = mimeType!.trim();
-    }
-    return _firestore
-        .collection('stories')
-        .doc(storyId)
-        .collection('evidence')
-        .add(data);
+    await batch.commit();
+    onProgress?.call(1);
   }
 
-  /// Saves a photo or document inside its evidence document, so it follows the
-  /// story's privacy rules. The project has no Firebase Storage bucket.
-  Future<DocumentReference<Map<String, dynamic>>> addEvidenceFile({
-    required String storyId,
-    required String uploadedBy,
-    required EvidenceFile file,
-    String? caption,
-    String? sourceNote,
-    int order = 0,
-  }) => addEvidence(
-    storyId: storyId,
-    uploadedBy: uploadedBy,
-    kind: file.isImage ? 'photograph' : 'document',
-    fileName: file.name,
-    caption: caption,
-    sourceNote: sourceNote,
-    mimeType: file.mimeType,
-    bytes: Blob(file.bytes),
-    order: order,
-  );
-
-  Future<void> updateEvidence(
+  /// Downloads an audio or video attachment.
+  Future<Uint8List> loadMedia(
     String storyId,
     String evidenceId,
-    Map<String, dynamic> data,
-  ) {
-    return _firestore
-        .collection('stories')
-        .doc(storyId)
-        .collection('evidence')
-        .doc(evidenceId)
-        .update(data);
+    int sizeBytes,
+  ) async {
+    final chunks = await _evidence(
+      storyId,
+      evidenceId,
+    ).collection('chunks').orderBy('index').get();
+    final builder = BytesBuilder(copy: false);
+    for (final chunk in chunks.docs) {
+      builder.add((chunk.data()['bytes'] as Blob).bytes);
+    }
+    if (builder.length != sizeBytes) {
+      throw StateError('The attachment is incomplete.');
+    }
+    return builder.takeBytes();
   }
 
-  Future<void> deleteEvidence(
-    String storyId,
-    String evidenceId, {
+  Future<void> editEvidence({
+    required String storyId,
+    required String evidenceId,
+    required String editorId,
+    required String name,
+    required Map<String, dynamic> before,
+    required Map<String, dynamic> after,
+  }) async {
+    final changes = describeChanges(before, after, evidence: true);
+    if (changes.isEmpty) return;
+    final batch = _firestore.batch();
+    batch.update(_evidence(storyId, evidenceId), {
+      for (final change in changes) change['key']!: after[change['key']],
+    });
+    _record(batch, storyId, editorId, 'Edited evidence: $name',
+        changes: changes);
+    await batch.commit();
+  }
+
+  Future<void> deleteEvidence({
+    required String storyId,
+    required String evidenceId,
+    required String editorId,
+    required String name,
     String? storagePath,
+    int chunkCount = 0,
   }) async {
     if (storagePath?.isNotEmpty == true) {
       await FirebaseStorage.instance.ref(storagePath).delete();
     }
-    await _firestore
-        .collection('stories')
-        .doc(storyId)
-        .collection('evidence')
-        .doc(evidenceId)
-        .delete();
+    final ref = _evidence(storyId, evidenceId);
+    final batch = _firestore.batch();
+    for (var i = 0; i < chunkCount; i++) {
+      batch.delete(ref.collection('chunks').doc('$i'));
+    }
+    batch.delete(ref);
+    _record(batch, storyId, editorId, 'Deleted evidence: $name');
+    await batch.commit();
   }
 
-  Future<void> reorderEvidence(String storyId, List<String> evidenceIds) async {
+  Future<void> reorderEvidence({
+    required String storyId,
+    required String editorId,
+    required List<String> evidenceIds,
+  }) async {
     final batch = _firestore.batch();
     for (var i = 0; i < evidenceIds.length; i++) {
-      batch.update(
-        _firestore
-            .collection('stories')
-            .doc(storyId)
-            .collection('evidence')
-            .doc(evidenceIds[i]),
-        {'order': i},
-      );
+      batch.update(_evidence(storyId, evidenceIds[i]), {'order': i});
     }
+    _record(batch, storyId, editorId, 'Reordered evidence');
     await batch.commit();
   }
 

@@ -6,7 +6,6 @@ import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:http/http.dart' as http;
@@ -14,6 +13,7 @@ import 'package:usa_zipcode_address_lookup/usa_zipcode_address_lookup.dart';
 
 import 'data/auth_repository.dart';
 import 'data/evidence_file.dart';
+import 'data/story_details.dart';
 import 'data/story_repository.dart';
 import 'data/family_repository.dart';
 import 'data/question_repository.dart';
@@ -22,6 +22,9 @@ import 'data/timeline_repository.dart';
 import 'data/discovery_repository.dart';
 import 'data/location_catalog.dart';
 import 'firebase_options.dart';
+import 'stories/edit_history.dart';
+import 'stories/evidence_section.dart';
+import 'stories/evidence_sheet.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -131,6 +134,7 @@ class Story {
     required this.visibility,
     this.storyId,
     this.isRecording = false,
+    this.data = const {},
   });
 
   final String title;
@@ -143,6 +147,20 @@ class Story {
   final String visibility;
   final String? storyId;
   final bool isRecording;
+
+  /// The saved Firestore fields, or empty for a sample story.
+  final Map<String, dynamic> data;
+
+  String? get creatorId => data['creatorId'] as String?;
+
+  /// Every place the story names, for grouping on the map.
+  Set<String> get places {
+    final labels = {
+      for (final place in storyLocations(data['locations']))
+        place['label'] as String? ?? 'Unnamed place',
+    };
+    return labels.isEmpty ? {location} : labels;
+  }
 }
 
 final mockStories = <Story>[
@@ -901,24 +919,23 @@ String _displayVisibility(String? raw) {
   return '${raw[0].toUpperCase()}${raw.substring(1).toLowerCase()}';
 }
 
-Story _storyFromDocument(QueryDocumentSnapshot<Map<String, dynamic>> doc) {
-  final data = doc.data();
+Story _storyFromDocument(DocumentSnapshot<Map<String, dynamic>> doc) {
+  final data = doc.data() ?? const <String, dynamic>{};
+  final locations = storyLocations(data['locations']);
+  final username = data['creatorUsername'] as String?;
   return Story(
     storyId: doc.id,
     title: data['title'] as String? ?? 'Untitled story',
     description: data['description'] as String? ?? '',
-    type: data['storyType'] as String? ?? 'Personal',
-    evidence: data['evidenceType'] as String? ?? 'Oral account',
-    date:
-        (data['date'] as Map<String, dynamic>?)?['start'] as String? ??
-        'Unknown',
-    location: (data['locations'] as List?)?.isNotEmpty == true
-        ? ((data['locations'] as List).first as Map<String, dynamic>)['label']
-                  as String? ??
-              'Location not added'
-        : 'Location not added',
-    creator: data['creatorId'] as String? ?? 'Kindred storyteller',
+    type: displayLabel(data['storyType'], fallback: 'Personal'),
+    evidence: displayLabel(data['evidenceType'], fallback: 'Oral account'),
+    date: StoryDate.fromMap(data['date'])?.label ?? 'Unknown',
+    location: locations.isEmpty
+        ? 'Location not added'
+        : locations.first['label'] as String? ?? 'Unnamed place',
+    creator: username == null ? 'Kindred storyteller' : '@$username',
     visibility: _displayVisibility(data['visibility'] as String?),
+    data: data,
   );
 }
 
@@ -1125,302 +1142,159 @@ class StoryCard extends StatelessWidget {
   );
 }
 
-class StoryDetail extends StatelessWidget {
-  const StoryDetail({super.key, required this.story});
+class StoryDetail extends StatefulWidget {
+  const StoryDetail({
+    super.key,
+    required this.story,
+    this.repository,
+    this.viewerId,
+  });
   final Story story;
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(
-      title: const Text('Story'),
-      actions: [
-        if (story.storyId != null)
-          IconButton(
-            tooltip: 'Edit story',
-            icon: const Icon(Icons.edit_outlined),
-            onPressed: () => _editStory(context),
-          ),
-      ],
-    ),
-    body: ListView(
-      padding: const EdgeInsets.all(20),
-      children: [
-        Chip(label: Text(story.evidence)),
-        const SizedBox(height: 12),
-        Text(
-          story.title,
-          style: Theme.of(context).textTheme.headlineSmall
-              ?.copyWith(fontWeight: FontWeight.w700),
-        ),
-        const SizedBox(height: 12),
-        Text(story.description, style: Theme.of(context).textTheme.bodyLarge),
-        const SizedBox(height: 20),
-        Card(
-          child: ListTile(
-            leading: const CircleAvatar(child: Icon(Icons.person)),
-            title: Text(story.creator),
-            subtitle: Text('${story.type} · ${story.visibility}'),
-          ),
-        ),
-        const SizedBox(height: 12),
-        ListTile(
-          leading: const Icon(Icons.calendar_today_outlined),
-          title: const Text('When'),
-          subtitle: Text(story.date),
-        ),
-        if (story.storyId != null) EvidenceLive(storyId: story.storyId!),
-        ListTile(
-          leading: const Icon(Icons.place_outlined),
-          title: const Text('Where'),
-          subtitle: Text(story.location),
-        ),
-        if (story.isRecording)
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.graphic_eq),
-              title: const Text('Recorded conversation'),
-              subtitle: const Text('Original audio is preserved'),
-              trailing: IconButton(
-                onPressed: () {},
-                icon: const Icon(Icons.play_circle_outline),
-              ),
-            ),
-          ),
-        const SizedBox(height: 18),
-        OutlinedButton.icon(
-          onPressed: () {},
-          icon: const Icon(Icons.share_outlined),
-          label: const Text('Share story'),
-        ),
-      ],
-    ),
-  );
 
-  Future<void> _editStory(BuildContext context) async {
-    final title = TextEditingController(text: story.title);
-    final description = TextEditingController(text: story.description);
-    final result = await showDialog<(String, String)>(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('Edit story'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: title,
-              decoration: const InputDecoration(labelText: 'Title'),
-            ),
-            TextField(
-              controller: description,
-              maxLines: 4,
-              decoration: const InputDecoration(labelText: 'Description'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, (
-              title.text.trim(),
-              description.text.trim(),
-            )),
-            child: const Text('Save'),
-          ),
-        ],
-      ),
-    );
-    if (result == null ||
-        result.$1.isEmpty ||
-        story.storyId == null ||
-        !context.mounted) {
-      return;
-    }
-    try {
-      await FirestoreStoryRepository().updateStoryWithHistory(
-        storyId: story.storyId!,
-        previousTitle: story.title,
-        previousDescription: story.description,
-        changes: {'title': result.$1, 'description': result.$2},
-      );
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Story updated; original content preserved.'),
-          ),
-        );
-      }
-    } catch (_) {
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Could not save changes. Check your connection and retry.',
-            ),
-          ),
-        );
-      }
-    }
-  }
+  /// Tests pass these; the app uses Firebase and the signed-in user.
+  final FirestoreStoryRepository? repository;
+  final String? viewerId;
+
+  @override
+  State<StoryDetail> createState() => _StoryDetailState();
 }
 
-class EvidenceLive extends StatelessWidget {
-  const EvidenceLive({super.key, required this.storyId});
-  final String storyId;
+class _StoryDetailState extends State<StoryDetail> {
+  late final _repository = widget.repository ?? FirestoreStoryRepository();
+  late final Stream<Story> _stream = widget.story.storyId == null
+      ? const Stream.empty()
+      : _repository
+            .watchStory(widget.story.storyId!)
+            .where((doc) => doc.exists)
+            .map(_storyFromDocument);
+
+  String? get _viewerId =>
+      widget.viewerId ??
+      (Firebase.apps.isEmpty ? null : FirebaseAuth.instance.currentUser?.uid);
 
   @override
-  Widget build(BuildContext context) {
-    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: FirestoreStoryRepository().watchEvidence(storyId),
-      builder: (context, snapshot) {
-        if (snapshot.hasError) {
-          return const Card(
-            child: ListTile(
-              leading: Icon(Icons.lock_outline),
-              title: Text('Evidence unavailable'),
-              subtitle: Text(
-                'You may not have permission to view this evidence.',
-              ),
-            ),
-          );
-        }
-        if (!snapshot.hasData) {
-          return const Padding(
-            padding: EdgeInsets.all(16),
-            child: CircularProgressIndicator(),
-          );
-        }
-        if (snapshot.data!.docs.isEmpty) {
-          return const Card(
-            child: ListTile(title: Text('No evidence attached yet')),
-          );
-        }
-        final items = snapshot.data!.docs.map((doc) {
-          final data = doc.data();
-          final description = [
-            data['caption'],
-            data['sourceNote'],
-          ].whereType<String>().where((value) => value.isNotEmpty).join(' · ');
-          final bytes = data['bytes'];
-          final tile = ListTile(
-            leading: Icon(
-              data['kind'] == 'photograph'
-                  ? Icons.photo_outlined
-                  : Icons.description_outlined,
-            ),
-            title: Text(
-              data['fileName'] as String? ??
-                  data['kind'] as String? ??
-                  'Evidence',
-            ),
-            subtitle: description.isEmpty ? null : Text(description),
-            trailing: PopupMenuButton<String>(
-              tooltip: 'Evidence actions',
-              onSelected: (action) async {
-                final repository = FirestoreStoryRepository();
-                if (action == 'delete') {
-                  await repository.deleteEvidence(
-                    storyId,
-                    doc.id,
-                    storagePath: data['storagePath'] as String?,
-                  );
-                } else if (action == 'edit' && context.mounted) {
-                  final caption = await _editEvidence(
-                    context,
-                    data['caption'] as String? ?? '',
-                  );
-                  if (caption != null) {
-                    await repository.updateEvidence(storyId, doc.id, {
-                      'caption': caption,
-                    });
-                  }
-                }
-              },
-              itemBuilder: (_) => const [
-                PopupMenuItem(value: 'edit', child: Text('Edit caption')),
-                PopupMenuItem(value: 'delete', child: Text('Delete evidence')),
-              ],
-            ),
-          );
-          if (bytes is! Blob || data['kind'] != 'photograph') return tile;
-          return Column(
-            children: [
-              Image.memory(
-                bytes.bytes,
-                width: double.infinity,
-                height: 220,
-                fit: BoxFit.cover,
-                gaplessPlayback: true,
-                errorBuilder: (_, _, _) => const SizedBox.shrink(),
-              ),
-              tile,
-            ],
-          );
-        }).toList();
-        return Card(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const ListTile(
-                title: Text(
-                  'Evidence',
-                  style: TextStyle(fontWeight: FontWeight.bold),
+  Widget build(BuildContext context) => StreamBuilder<Story>(
+    stream: _stream,
+    initialData: widget.story,
+    builder: (context, snapshot) => _page(snapshot.data ?? widget.story),
+  );
+
+  Widget _page(Story story) {
+    final storyId = story.storyId;
+    final viewerId = _viewerId;
+    final isOwner =
+        storyId != null && viewerId != null && story.creatorId == viewerId;
+    final editedAt = story.data['editedAt'];
+    final sourceNotes = story.data['sourceNotes'] as String? ?? '';
+    final locations = storyLocations(story.data['locations']);
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Story'),
+        actions: [
+          if (isOwner)
+            IconButton(
+              tooltip: 'Edit story',
+              icon: const Icon(Icons.edit_outlined),
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => StoryForm(
+                    story: story,
+                    repository: _repository,
+                    editorId: viewerId,
+                  ),
                 ),
               ),
-              ReorderableListView(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                onReorderItem: (oldIndex, newIndex) async {
-                  final ids = snapshot.data!.docs.map((doc) => doc.id).toList();
-                  final id = ids.removeAt(oldIndex);
-                  ids.insert(newIndex, id);
-                  await FirestoreStoryRepository().reorderEvidence(
-                    storyId,
-                    ids,
-                  );
-                },
-                children: items
-                    .toList()
-                    .asMap()
-                    .entries
-                    .map(
-                      (entry) => KeyedSubtree(
-                        key: ValueKey(snapshot.data!.docs[entry.key].id),
-                        child: entry.value,
-                      ),
-                    )
-                    .toList(),
+            ),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          Chip(label: Text(story.evidence)),
+          const SizedBox(height: 12),
+          Text(
+            story.title,
+            style: Theme.of(context).textTheme.headlineSmall
+                ?.copyWith(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 12),
+          Text(story.description, style: Theme.of(context).textTheme.bodyLarge),
+          const SizedBox(height: 20),
+          Card(
+            child: ListTile(
+              leading: const CircleAvatar(child: Icon(Icons.person)),
+              title: Text(isOwner ? '${story.creator} (you)' : story.creator),
+              subtitle: Text(
+                [
+                  '${story.type} · ${story.visibility}',
+                  if (editedAt is Timestamp)
+                    'Edited ${formatDate(isoDate(editedAt.toDate()), 'day')}',
+                ].join('\n'),
               ),
-            ],
+            ),
           ),
-        );
-      },
-    );
-  }
-
-  static Future<String?> _editEvidence(
-    BuildContext context,
-    String initial,
-  ) async {
-    final controller = TextEditingController(text: initial);
-    return showDialog<String>(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('Edit caption'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: 'Caption'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
+          const SizedBox(height: 12),
+          ListTile(
+            leading: const Icon(Icons.calendar_today_outlined),
+            title: const Text('When'),
+            subtitle: Text(story.date),
           ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, controller.text.trim()),
-            child: const Text('Save'),
+          if (storyId != null)
+            EvidenceSection(
+              storyId: storyId,
+              repository: _repository,
+              defaultType: story.data['evidenceType'] as String? ??
+                  'oral_account',
+              ownerId: isOwner ? viewerId : null,
+            ),
+          ListTile(
+            leading: const Icon(Icons.place_outlined),
+            title: const Text('Where'),
+            subtitle: Text(
+              locations.isEmpty
+                  ? story.location
+                  : locations.map(locationLabel).join('\n'),
+            ),
+          ),
+          if (sourceNotes.isNotEmpty)
+            ListTile(
+              leading: const Icon(Icons.menu_book_outlined),
+              title: const Text('Source notes'),
+              subtitle: Text(sourceNotes),
+            ),
+          if (isOwner)
+            ListTile(
+              leading: const Icon(Icons.history),
+              title: const Text('Edit history'),
+              subtitle: const Text('Only you can see this'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => EditHistoryPage(
+                    storyId: storyId,
+                    repository: _repository,
+                    editor: story.creator,
+                  ),
+                ),
+              ),
+            ),
+          if (story.isRecording)
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.graphic_eq),
+                title: const Text('Recorded conversation'),
+                subtitle: const Text('Original audio is preserved'),
+                trailing: IconButton(
+                  onPressed: () {},
+                  icon: const Icon(Icons.play_circle_outline),
+                ),
+              ),
+            ),
+          const SizedBox(height: 18),
+          OutlinedButton.icon(
+            onPressed: () {},
+            icon: const Icon(Icons.share_outlined),
+            label: const Text('Share story'),
           ),
         ],
       ),
@@ -1502,8 +1376,19 @@ class _CreateOption extends StatelessWidget {
 }
 
 class StoryForm extends StatefulWidget {
-  const StoryForm({super.key, required this.onCreated});
-  final ValueChanged<Story> onCreated;
+  const StoryForm({
+    super.key,
+    this.onCreated,
+    this.story,
+    this.repository,
+    this.editorId,
+  }) : assert(story == null || editorId != null);
+  final ValueChanged<Story>? onCreated;
+
+  /// The story to edit, or null to create one.
+  final Story? story;
+  final FirestoreStoryRepository? repository;
+  final String? editorId;
   @override
   State<StoryForm> createState() => _StoryFormState();
 }
@@ -1511,19 +1396,19 @@ class StoryForm extends StatefulWidget {
 class _StoryFormState extends State<StoryForm> {
   final _title = TextEditingController();
   final _description = TextEditingController();
-  final _evidenceCaption = TextEditingController();
-  final _evidenceSource = TextEditingController();
+  final _sourceNotes = TextEditingController();
   String _type = 'Family';
   String _evidence = 'Oral account';
   String _visibility = 'Public';
   String _status = 'published';
-  final List<EvidenceFile> _pickedFiles = [];
-  String? _pickError;
+  final List<EvidenceDraft> _drafts = [];
+  double? _uploadProgress;
   String? _publishError;
   // Set once the story itself is saved, so a retry only sends what is missing.
   String? _savedStoryId;
   int _savedFiles = 0;
-  String _dateConfidence = 'approximate';
+  String _datePrecision = 'year';
+  bool _dateIsGuess = true;
   String _dateShape = 'single';
   final _dateStart = TextEditingController();
   final _dateEnd = TextEditingController();
@@ -1539,12 +1424,59 @@ class _StoryFormState extends State<StoryForm> {
   final List<Map<String, dynamic>> _locations = [];
   bool _publishing = false;
 
+  bool get _editing => widget.story != null;
+
+  @override
+  void initState() {
+    super.initState();
+    final data = widget.story?.data;
+    if (data == null) return;
+    _title.text = data['title'] as String? ?? '';
+    _description.text = data['description'] as String? ?? '';
+    _sourceNotes.text = data['sourceNotes'] as String? ?? '';
+    _type = _pickFrom(_storyTypes, data['storyType'], _type);
+    _evidence = _pickFrom(
+      evidenceTypes.values,
+      displayLabel(data['evidenceType']),
+      _evidence,
+    );
+    // Unknown values must never turn a hidden story public.
+    _visibility = _pickFrom(_visibilities, data['visibility'], 'Private');
+    _status = data['status'] == 'published' ? 'published' : 'draft';
+    final date = StoryDate.fromMap(data['date']);
+    if (date != null) {
+      _datePrecision = date.precision;
+      _dateIsGuess = date.approximate;
+      _dateShape = date.end == null ? 'single' : 'range';
+      _dateStart.text = date.start;
+      _dateEnd.text = date.end ?? '';
+    }
+    _locations.addAll(storyLocations(data['locations']));
+  }
+
+  static const _storyTypes = [
+    'Family',
+    'Local',
+    'Cultural',
+    'Personal',
+    'Oral',
+  ];
+  static const _visibilities = ['Public', 'Private', 'Family', 'Invited'];
+
+  static String _pickFrom(
+    Iterable<String> options,
+    Object? value,
+    String fallback,
+  ) => options.firstWhere(
+    (o) => o.toLowerCase() == '$value'.toLowerCase(),
+    orElse: () => fallback,
+  );
+
   @override
   void dispose() {
     _title.dispose();
     _description.dispose();
-    _evidenceCaption.dispose();
-    _evidenceSource.dispose();
+    _sourceNotes.dispose();
     _dateStart.dispose();
     _dateEnd.dispose();
     _latitude.dispose();
@@ -1555,182 +1487,164 @@ class _StoryFormState extends State<StoryForm> {
     super.dispose();
   }
 
-  Future<void> _pickFiles({required bool photos}) async {
-    _pickError = null;
-    try {
-      final result = await FilePicker.platform.pickFiles(
-        allowMultiple: true,
-        withData: true,
-        // FileType.image opens the phone's photo library instead of its files.
-        type: photos ? FileType.image : FileType.custom,
-        allowedExtensions: photos ? null : ['pdf', 'doc', 'docx'],
-      );
-      for (final file in result?.files ?? <PlatformFile>[]) {
-        final bytes = file.bytes;
-        if (bytes == null) {
-          _pickError = '${file.name} could not be read.';
-          continue;
-        }
-        try {
-          _pickedFiles.add(
-            photos
-                ? await EvidenceFile.photo(file.name, bytes)
-                : EvidenceFile.document(file.name, bytes),
-          );
-        } on EvidenceFileException catch (error) {
-          _pickError = error.message;
-        }
-      }
-    } catch (error) {
-      _pickError = 'Could not open your files: $error';
-    }
-    if (mounted) setState(() {});
+  String get _evidenceKey => _evidence.toLowerCase().replaceAll(' ', '_');
+
+  String get _descriptionText => _description.text.trim().isEmpty
+      ? 'A new Kindred story.'
+      : _description.text.trim();
+
+  StoryDate? get _date {
+    final start = _dateStart.text;
+    if (start.isEmpty) return null;
+    final end = _dateShape == 'range' ? _dateEnd.text : '';
+    return StoryDate(
+      start: start,
+      end: end.isEmpty ? null : end,
+      precision: _datePrecision,
+      approximate: _dateIsGuess,
+    );
   }
+
+  /// Returns what must be fixed before saving, or null.
+  String? get _problem {
+    if (_title.text.trim().isEmpty) return 'Add a story title.';
+    final date = _date;
+    if (date?.end != null && date!.end!.compareTo(date.start) < 0) {
+      return 'The end date is before the start date.';
+    }
+    if (_dateShape == 'range' && _dateEnd.text.isNotEmpty && date == null) {
+      return 'Choose a start date too.';
+    }
+    return null;
+  }
+
+  Future<String?> _username(String uid) async {
+    try {
+      final profile = await UserRepository().getProfile(uid);
+      return profile.data()?['username'] as String?;
+    } catch (_) {
+      return null; // The story can still be saved without it.
+    }
+  }
+
+  Future<void> _saveEdits() async => widget.repository!.editStory(
+    storyId: widget.story!.storyId!,
+    editorId: widget.editorId!,
+    before: widget.story!.data,
+    // Stories saved before names were shown gain one when they are edited.
+    creatorUsername: widget.story!.data['creatorUsername'] == null
+        ? await _username(widget.editorId!)
+        : null,
+    after: {
+      'title': _title.text.trim(),
+      'description': _description.text.trim(),
+      'storyType': _type.toLowerCase(),
+      'evidenceType': _evidenceKey,
+      'sourceNotes': _sourceNotes.text.trim(),
+      'visibility': _visibility.toLowerCase(),
+      'status': _status,
+      'date': _date?.toMap(),
+      'locations': _locations,
+    },
+  );
 
   Future<void> _save(User user) async {
     final repository = FirestoreStoryRepository();
     final storyId = _savedStoryId ??= (await repository.createStory(
       creatorId: user.uid,
+      creatorUsername: await _username(user.uid),
       title: _title.text.trim(),
-      description: _description.text.trim().isEmpty
-          ? 'A new Kindred story.'
-          : _description.text.trim(),
+      description: _descriptionText,
       storyType: _type.toLowerCase(),
-      evidenceType: _evidence.toLowerCase().replaceAll(' ', '_'),
+      evidenceType: _evidenceKey,
       visibility: _visibility.toLowerCase(),
       status: _status,
-      sourceNotes: _evidenceSource.text,
-      date: _dateStart.text.trim().isEmpty
-          ? null
-          : {
-              'kind': _dateConfidence,
-              'start': _dateStart.text.trim(),
-              if (_dateShape == 'range' && _dateEnd.text.trim().isNotEmpty)
-                'end': _dateEnd.text.trim(),
-            },
+      sourceNotes: _sourceNotes.text.trim(),
+      date: _date?.toMap(),
       locations: _locations,
     )).id;
-    while (_savedFiles < _pickedFiles.length) {
-      await repository.addEvidenceFile(
-        storyId: storyId,
-        uploadedBy: user.uid,
-        file: _pickedFiles[_savedFiles],
-        caption: _evidenceCaption.text,
-        sourceNote: _evidenceSource.text,
-        order: _savedFiles,
-      );
-      _savedFiles++;
-    }
-    if (_pickedFiles.isEmpty &&
-        (_evidenceCaption.text.trim().isNotEmpty ||
-            _evidenceSource.text.trim().isNotEmpty)) {
+    while (_savedFiles < _drafts.length) {
       await repository.addEvidence(
         storyId: storyId,
         uploadedBy: user.uid,
-        kind: _evidence.toLowerCase().replaceAll(' ', '_'),
-        caption: _evidenceCaption.text,
-        sourceNote: _evidenceSource.text,
+        draft: _drafts[_savedFiles],
+        order: _savedFiles,
+        onProgress: (fraction) {
+          if (mounted) {
+            setState(
+              () => _uploadProgress = (_savedFiles + fraction) / _drafts.length,
+            );
+          }
+        },
       );
+      _savedFiles++;
     }
   }
 
-  void _showEvidenceSheet() {
-    var picking = false;
-    showModalBottomSheet<void>(
+  Future<void> _submit() async {
+    final navigator = Navigator.of(context);
+    final problem = _problem;
+    if (problem != null) {
+      setState(() => _publishError = problem);
+      return;
+    }
+    if (!_editing &&
+        Firebase.apps.isNotEmpty &&
+        FirebaseAuth.instance.currentUser == null) {
+      navigator.push(MaterialPageRoute(builder: (_) => const AuthPage()));
+      return;
+    }
+    setState(() {
+      _publishing = true;
+      _publishError = null;
+    });
+    final user = Firebase.apps.isEmpty
+        ? null
+        : FirebaseAuth.instance.currentUser;
+    try {
+      if (_editing) {
+        await _saveEdits();
+      } else if (user != null) {
+        await _save(user);
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _publishing = false;
+        _publishError = _savedStoryId == null
+            ? 'Your story could not be saved. Check your connection and try again.'
+            : 'Your story was saved, but some evidence was not. Press again to retry.';
+      });
+      return;
+    }
+    widget.onCreated?.call(
+      Story(
+        title: _title.text.trim(),
+        description: _descriptionText,
+        type: _type,
+        evidence: _evidence,
+        date: _date?.label ?? 'Unknown',
+        location: _locations.isEmpty
+            ? 'Location not added'
+            : _locations.first['label'] as String,
+        creator: 'Story Keeper',
+        visibility: _visibility,
+        data: {'locations': List.of(_locations)},
+      ),
+    );
+    if (!mounted) return;
+    setState(() => _publishing = false);
+    navigator.pop();
+  }
+
+  Future<void> _showEvidenceSheet() async {
+    await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      // The sheet is its own route, so it needs its own setState to show picks.
-      builder: (_) => StatefulBuilder(
-        builder: (sheetContext, setSheetState) {
-          Future<void> pick({required bool photos}) async {
-            setSheetState(() => picking = true);
-            await _pickFiles(photos: photos);
-            picking = false;
-            if (sheetContext.mounted) setSheetState(() {});
-          }
-
-          return SingleChildScrollView(
-            padding: EdgeInsets.fromLTRB(
-              20,
-              20,
-              20,
-              20 + MediaQuery.viewInsetsOf(sheetContext).bottom,
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const Text(
-                  'Photos and documents',
-                  style: TextStyle(fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 12),
-                OutlinedButton.icon(
-                  onPressed: picking ? null : () => pick(photos: true),
-                  icon: const Icon(Icons.add_photo_alternate_outlined),
-                  label: Text(picking ? 'Adding…' : 'Choose photos'),
-                ),
-                const SizedBox(height: 8),
-                OutlinedButton.icon(
-                  onPressed: picking ? null : () => pick(photos: false),
-                  icon: const Icon(Icons.upload_file),
-                  label: const Text('Choose documents'),
-                ),
-                if (_pickError != null) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    _pickError!,
-                    style: TextStyle(
-                      color: Theme.of(sheetContext).colorScheme.error,
-                    ),
-                  ),
-                ],
-                for (final file in _pickedFiles)
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: file.isImage
-                        ? Image.memory(
-                            file.bytes,
-                            width: 48,
-                            height: 48,
-                            fit: BoxFit.cover,
-                          )
-                        : const Icon(Icons.insert_drive_file_outlined),
-                    title: Text(file.name),
-                    subtitle: Text('${file.bytes.length ~/ 1024} KB'),
-                    trailing: IconButton(
-                      tooltip: 'Remove file',
-                      icon: const Icon(Icons.close),
-                      onPressed: () {
-                        setState(() => _pickedFiles.remove(file));
-                        setSheetState(() {});
-                      },
-                    ),
-                  ),
-                TextField(
-                  controller: _evidenceCaption,
-                  decoration: const InputDecoration(
-                    labelText: 'Caption (optional)',
-                  ),
-                ),
-                TextField(
-                  controller: _evidenceSource,
-                  decoration: const InputDecoration(
-                    labelText: 'Source note (optional)',
-                  ),
-                ),
-                const SizedBox(height: 16),
-                FilledButton(
-                  onPressed: picking ? null : () => Navigator.pop(sheetContext),
-                  child: const Text('Done'),
-                ),
-              ],
-            ),
-          );
-        },
-      ),
+      builder: (_) => EvidenceSheet(drafts: _drafts, defaultType: _evidenceKey),
     );
+    if (mounted) setState(() {});
   }
 
   void _resetLocationInputs() {
@@ -1867,7 +1781,9 @@ class _StoryFormState extends State<StoryForm> {
   }
 
   Future<void> _pickDate(TextEditingController target) async {
-    var selected = DateTime.tryParse(target.text) ?? DateTime(1968, 1, 1);
+    var selected = parseDateValue(target.text) ?? DateTime(1968, 1, 1);
+    final step = _datePrecision == 'decade' ? 10 : 1;
+    const firstYear = 1000;
     await showModalBottomSheet<void>(
       context: context,
       builder: (sheetContext) => SizedBox(
@@ -1885,8 +1801,7 @@ class _StoryFormState extends State<StoryForm> {
                   ),
                   TextButton(
                     onPressed: () {
-                      target.text =
-                          '${selected.year}-${selected.month.toString().padLeft(2, '0')}-${selected.day.toString().padLeft(2, '0')}';
+                      target.text = dateValue(selected, _datePrecision);
                       Navigator.pop(sheetContext);
                     },
                     child: const Text('Done'),
@@ -1895,7 +1810,22 @@ class _StoryFormState extends State<StoryForm> {
               ),
             ),
             Expanded(
-              child: _dateConfidence == 'exact'
+              child: _datePrecision == 'year' || _datePrecision == 'decade'
+                  ? CupertinoPicker.builder(
+                      itemExtent: 36,
+                      scrollController: FixedExtentScrollController(
+                        initialItem: (selected.year - firstYear) ~/ step,
+                      ),
+                      childCount: (DateTime.now().year - firstYear) ~/ step + 1,
+                      onSelectedItemChanged: (i) =>
+                          selected = DateTime(firstYear + i * step),
+                      itemBuilder: (_, i) => Center(
+                        child: Text(
+                          '${firstYear + i * step}${step == 10 ? 's' : ''}',
+                        ),
+                      ),
+                    )
+                  : _datePrecision == 'day'
                   ? CupertinoDatePicker(
                       mode: CupertinoDatePickerMode.date,
                       initialDateTime: selected,
@@ -1919,9 +1849,31 @@ class _StoryFormState extends State<StoryForm> {
     if (mounted) setState(() {});
   }
 
+  Widget _dateField(TextEditingController target, String label) => InkWell(
+    onTap: () => _pickDate(target),
+    child: InputDecorator(
+      isEmpty: target.text.isEmpty,
+      decoration: InputDecoration(
+        labelText: label,
+        hintText: 'Scroll to choose',
+        border: const OutlineInputBorder(),
+        suffixIcon: target.text.isEmpty
+            ? null
+            : IconButton(
+                tooltip: 'Clear date',
+                icon: const Icon(Icons.close),
+                onPressed: () => setState(target.clear),
+              ),
+      ),
+      child: Text(
+        target.text.isEmpty ? '' : formatDate(target.text, _datePrecision),
+      ),
+    ),
+  );
+
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('Share a story')),
+    appBar: AppBar(title: Text(_editing ? 'Edit story' : 'Share a story')),
     body: ListView(
       padding: const EdgeInsets.all(20),
       children: [
@@ -1949,13 +1901,9 @@ class _StoryFormState extends State<StoryForm> {
             labelText: 'Story type',
             border: OutlineInputBorder(),
           ),
-          items: [
-            'Family',
-            'Local',
-            'Cultural',
-            'Personal',
-            'Oral',
-          ].map((v) => DropdownMenuItem(value: v, child: Text(v))).toList(),
+          items: _storyTypes
+              .map((v) => DropdownMenuItem(value: v, child: Text(v)))
+              .toList(),
           onChanged: (v) => setState(() => _type = v!),
         ),
         const SizedBox(height: 14),
@@ -1965,13 +1913,20 @@ class _StoryFormState extends State<StoryForm> {
             labelText: 'What kind of history is this?',
             border: OutlineInputBorder(),
           ),
-          items: [
-            'Firsthand memory',
-            'Oral account',
-            'Documented fact',
-            'Unverified story',
-          ].map((v) => DropdownMenuItem(value: v, child: Text(v))).toList(),
+          items: evidenceTypes.values
+              .map((v) => DropdownMenuItem(value: v, child: Text(v)))
+              .toList(),
           onChanged: (v) => setState(() => _evidence = v!),
+        ),
+        const SizedBox(height: 14),
+        TextField(
+          controller: _sourceNotes,
+          maxLines: 2,
+          decoration: const InputDecoration(
+            labelText: 'Source notes (optional)',
+            hintText: 'How do you know this? Who told you?',
+            border: OutlineInputBorder(),
+          ),
         ),
         const SizedBox(height: 14),
         DropdownButtonFormField<String>(
@@ -1981,12 +1936,9 @@ class _StoryFormState extends State<StoryForm> {
             helperText: 'Public: everyone. Private: you and your family members. Family/Invited: listed people only.',
             border: OutlineInputBorder(),
           ),
-          items: [
-            'Public',
-            'Private',
-            'Family',
-            'Invited',
-          ].map((v) => DropdownMenuItem(value: v, child: Text(v))).toList(),
+          items: _visibilities
+              .map((v) => DropdownMenuItem(value: v, child: Text(v)))
+              .toList(),
           onChanged: (v) => setState(() => _visibility = v!),
         ),
         const SizedBox(height: 14),
@@ -2007,19 +1959,24 @@ class _StoryFormState extends State<StoryForm> {
           children: [
             Expanded(
               child: DropdownButtonFormField<String>(
-                initialValue: _dateConfidence,
+                initialValue: _datePrecision,
+                isExpanded: true,
                 decoration: const InputDecoration(
-                  labelText: 'Confidence',
+                  labelText: 'How exact is it?',
                   border: OutlineInputBorder(),
                 ),
-                items: const [
-                  DropdownMenuItem(
-                    value: 'approximate',
-                    child: Text('Approximate'),
-                  ),
-                  DropdownMenuItem(value: 'exact', child: Text('Exact')),
+                items: [
+                  for (final MapEntry(:key, :value) in datePrecisions.entries)
+                    DropdownMenuItem(value: key, child: Text(value)),
                 ],
-                onChanged: (v) => setState(() => _dateConfidence = v!),
+                onChanged: (v) => setState(() {
+                  _datePrecision = v!;
+                  // Keep the chosen dates, without inventing detail.
+                  for (final field in [_dateStart, _dateEnd]) {
+                    final date = parseDateValue(field.text);
+                    if (date != null) field.text = dateValue(date, v);
+                  }
+                }),
               ),
             ),
             const SizedBox(width: 10),
@@ -2039,34 +1996,17 @@ class _StoryFormState extends State<StoryForm> {
             ),
           ],
         ),
-        const Padding(
-          padding: EdgeInsets.only(top: 6),
-          child: Text(
-            'Approximate dates use month and year only. Exact dates include the day.',
-          ),
+        CheckboxListTile(
+          contentPadding: EdgeInsets.zero,
+          controlAffinity: ListTileControlAffinity.leading,
+          title: const Text('This date is approximate'),
+          value: _dateIsGuess,
+          onChanged: (v) => setState(() => _dateIsGuess = v!),
         ),
-        const SizedBox(height: 10),
-        TextField(
-          controller: _dateStart,
-          readOnly: true,
-          onTap: () => _pickDate(_dateStart),
-          decoration: const InputDecoration(
-            labelText: 'Date or year',
-            hintText: 'Scroll to choose',
-            border: OutlineInputBorder(),
-          ),
-        ),
+        _dateField(_dateStart, 'Date'),
         if (_dateShape == 'range') ...[
           const SizedBox(height: 10),
-          TextField(
-            controller: _dateEnd,
-            readOnly: true,
-            onTap: () => _pickDate(_dateEnd),
-            decoration: const InputDecoration(
-              labelText: 'End date or year',
-              border: OutlineInputBorder(),
-            ),
-          ),
+          _dateField(_dateEnd, 'End date'),
         ],
         const SizedBox(height: 14),
         DropdownButtonFormField<String>(
@@ -2299,17 +2239,20 @@ class _StoryFormState extends State<StoryForm> {
           ),
         ),
         const SizedBox(height: 18),
-        OutlinedButton.icon(
-          onPressed: _publishing || _savedStoryId != null
-              ? null
-              : _showEvidenceSheet,
-          icon: const Icon(Icons.add_photo_alternate_outlined),
-          label: Text(
-            _pickedFiles.isEmpty
-                ? 'Add photos or documents'
-                : 'Photos and documents (${_pickedFiles.length})',
+        if (_editing)
+          const Text('Add or change evidence on the story page.')
+        else
+          OutlinedButton.icon(
+            onPressed: _publishing || _savedStoryId != null
+                ? null
+                : _showEvidenceSheet,
+            icon: const Icon(Icons.add_photo_alternate_outlined),
+            label: Text(
+              _drafts.isEmpty
+                  ? 'Add photos, audio, video or documents'
+                  : 'Evidence (${_drafts.length})',
+            ),
           ),
-        ),
         if (_publishError != null) ...[
           const SizedBox(height: 12),
           Text(
@@ -2318,61 +2261,17 @@ class _StoryFormState extends State<StoryForm> {
           ),
         ],
         const SizedBox(height: 24),
+        if (_publishing && _uploadProgress != null) ...[
+          LinearProgressIndicator(value: _uploadProgress),
+          const SizedBox(height: 8),
+        ],
         FilledButton(
-          onPressed: _publishing
-              ? null
-              : () async {
-                  final navigator = Navigator.of(context);
-                  if (_title.text.trim().isEmpty) return;
-                  if (Firebase.apps.isNotEmpty &&
-                      FirebaseAuth.instance.currentUser == null) {
-                    navigator.push(
-                      MaterialPageRoute(builder: (_) => const AuthPage()),
-                    );
-                    return;
-                  }
-                  setState(() {
-                    _publishing = true;
-                    _publishError = null;
-                  });
-                  final user = Firebase.apps.isEmpty
-                      ? null
-                      : FirebaseAuth.instance.currentUser;
-                  if (user != null) {
-                    try {
-                      await _save(user);
-                    } catch (_) {
-                      if (!mounted) return;
-                      setState(() {
-                        _publishing = false;
-                        _publishError = _savedStoryId == null
-                            ? 'Your story could not be saved. Check your connection and try again.'
-                            : 'Your story was saved, but a photo or document was not. Press again to retry.';
-                      });
-                      return;
-                    }
-                  }
-                  widget.onCreated(
-                    Story(
-                      title: _title.text.trim(),
-                      description: _description.text.trim().isEmpty
-                          ? 'A new Kindred story.'
-                          : _description.text.trim(),
-                      type: _type,
-                      evidence: _evidence,
-                      date: 'Today',
-                      location: 'Add a place',
-                      creator: 'Story Keeper',
-                      visibility: _visibility,
-                    ),
-                  );
-                  if (!mounted) return;
-                  setState(() => _publishing = false);
-                  navigator.pop();
-                },
+          onPressed: _publishing ? null : _submit,
           child: Text(
             _publishing
                 ? 'Saving…'
+                : _editing
+                ? 'Save changes'
                 : _status == 'draft'
                 ? 'Save draft'
                 : 'Publish story',

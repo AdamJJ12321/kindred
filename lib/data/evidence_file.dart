@@ -1,3 +1,4 @@
+import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -6,6 +7,26 @@ import 'package:image/image.dart' as img;
 /// Firestore documents hold at most 1 MiB, so leave room for the other fields.
 const maxEvidenceBytes = 900 * 1024;
 
+/// Audio and video are split across several Firestore documents. The limit
+/// keeps them from using up the database's storage and download allowance.
+const maxMediaBytes = 15 * 1024 * 1024;
+
+const audioMimeTypes = <String, String>{
+  'mp3': 'audio/mpeg',
+  'm4a': 'audio/mp4',
+  'aac': 'audio/aac',
+  'wav': 'audio/wav',
+  'ogg': 'audio/ogg',
+  'flac': 'audio/flac',
+};
+const videoMimeTypes = <String, String>{
+  'mp4': 'video/mp4',
+  'm4v': 'video/mp4',
+  'mov': 'video/quicktime',
+  'webm': 'video/webm',
+  '3gp': 'video/3gpp',
+};
+
 class EvidenceFileException implements Exception {
   const EvidenceFileException(this.message);
   final String message;
@@ -13,7 +34,7 @@ class EvidenceFileException implements Exception {
   String toString() => message;
 }
 
-/// A photo or document that is small enough to save with its story.
+/// A photo, document, or audio or video clip that is small enough to save with its story.
 class EvidenceFile {
   const EvidenceFile({
     required this.name,
@@ -25,6 +46,37 @@ class EvidenceFile {
   final String mimeType;
 
   bool get isImage => mimeType.startsWith('image/');
+  bool get isMedia =>
+      mimeType.startsWith('audio/') || mimeType.startsWith('video/');
+
+  String get kind => isImage
+      ? 'photograph'
+      : isMedia
+      ? mimeType.split('/').first
+      : 'document';
+
+  /// Returns the type of an audio or video file, or throws when it cannot be
+  /// added. Takes only the size, so a huge video is refused before it is read.
+  static String checkMedia(String name, int size) {
+    final extension = name.split('.').last.toLowerCase();
+    final mimeType = audioMimeTypes[extension] ?? videoMimeTypes[extension];
+    if (mimeType == null) {
+      throw EvidenceFileException('$name is not a supported audio or video.');
+    }
+    if (size == 0) throw EvidenceFileException('$name is empty.');
+    if (size > maxMediaBytes) {
+      throw EvidenceFileException(
+        '$name is too large. Audio and video must be under 15 MB.',
+      );
+    }
+    return mimeType;
+  }
+
+  static EvidenceFile media(String name, Uint8List bytes) => EvidenceFile(
+    name: name,
+    bytes: bytes,
+    mimeType: checkMedia(name, bytes.length),
+  );
 
   static Future<EvidenceFile> photo(String name, Uint8List bytes) async =>
       EvidenceFile(
@@ -50,6 +102,34 @@ class EvidenceFile {
         _ => 'application/octet-stream',
       },
     );
+  }
+}
+
+/// Evidence that has been chosen but not saved yet. [id] stays the same when a
+/// failed save is retried, so a retry never leaves a duplicate.
+class EvidenceDraft {
+  EvidenceDraft({
+    this.file,
+    this.caption = '',
+    this.sourceNote = '',
+    this.evidenceType = 'oral_account',
+  });
+  final String id = _newId();
+  final EvidenceFile? file;
+  String caption;
+  String sourceNote;
+  String evidenceType;
+
+  String get name => file?.name ?? 'Written source';
+
+  static String _newId() {
+    const letters =
+        'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    final random = Random.secure();
+    return String.fromCharCodes([
+      for (var i = 0; i < 20; i++)
+        letters.codeUnitAt(random.nextInt(letters.length)),
+    ]);
   }
 }
 

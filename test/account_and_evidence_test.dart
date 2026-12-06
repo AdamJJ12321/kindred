@@ -98,7 +98,7 @@ void main() {
     final list = find.byType(Scrollable).first;
     await tester.scrollUntilVisible(hint, 300, scrollable: list);
     expect(hint, findsOneWidget);
-    final photos = find.text('Add photos or documents');
+    final photos = find.text('Add photos, audio, video or documents');
     await tester.scrollUntilVisible(photos, 300, scrollable: list);
     await tester.pumpAndSettle();
     await tester.tap(photos);

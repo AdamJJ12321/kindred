@@ -26,7 +26,9 @@ evidenceType: firsthand_memory | oral_account | documented_fact | unverified_sto
 sourceNotes?: string
 visibility: public | private | family | invited
 status: draft | published | archived | deleted
-date?: { kind: exact | approximate | range, start: timestamp, end?: timestamp }
+date?: { kind: exact | approximate, precision: day | month | year | decade, start: string, end?: string }
+creatorUsername?: string # must be the creator's own username
+editedAt?: timestamp
 location?: { label: string, latitude: number, longitude: number, precision: exact | neighborhood | city | region }
 locations?: { label: string, latitude: number, longitude: number, precision: exact | neighborhood | city | region }[]
 familyIds: string[]
@@ -43,9 +45,32 @@ kind: photograph | audio | video | document | other
 fileName?: string
 caption?: string
 sourceNote?: string
-storagePath?: string # Firebase Storage path; binary data is never stored in Firestore
+storagePath?: string # unused until the project has a Storage bucket
 mimeType?: string
 uploadedBy: string
+order: number
+evidenceType?: firsthand_memory | oral_account | documented_fact | unverified_story
+bytes?: blob # photos and documents
+chunkCount?: number # audio and video
+sizeBytes?: number
+```
+
+### `stories/{storyId}/evidence/{evidenceId}/chunks/{index}`
+
+```text
+index: number
+bytes: blob # at most 900 KB
+```
+
+### `stories/{storyId}/history/{entryId}`
+
+Creator-only and permanent.
+
+```text
+editedBy: string
+editedAt: timestamp
+summary: string
+changes: { field: string, before: string, after: string }[]
 ```
 
 ### `families/{familyId}`
